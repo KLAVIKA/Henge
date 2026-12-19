@@ -1,0 +1,616 @@
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -35,6 +35,7 @@
+             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
+         }
+     memset(m->hash, 0, sizeof m->hash);
++    memset(m->jit_claims, 0, sizeof m->jit_claims);
+     m->nblocks = 0;
+     m->nslots = 0;
+     m->nxchained = 0;
+@@ -139,7 +140,38 @@
+         return b;
+     }
+ 
+-    if (m->flush_pending) goto flush_unlocked;
++    uint32_t *claim = NULL;
++    int claimed = 0;
++    if (__atomic_load_n(&m->flush_pending, __ATOMIC_ACQUIRE)) goto flush_unlocked;
++    /* Small advisory single-flight window before allocating branch slots or code.
++       No CPU ever waits on a mutex or on another translator here: a collision,
++       a preempted owner or an urgent request falls back to the old parallel path. */
++    if (m->jit_dedup) {
++        claim = &m->jit_claims[h & ((1u << 16) - 1)];
++        uint32_t expected = 0;
++        claimed = __atomic_compare_exchange_n(claim, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
++        if (!claimed) {
++            uint64_t deadline = mach_absolute_time() + 24 * 8; /* <= 8 us of polling on M1 */
++            do {
++                b = find(m, h, va, pa, flags, gen);
++                if (b) {
++                    __atomic_add_fetch(&m->jit_claim_hits, 1, __ATOMIC_RELAXED);
++                    goto reuse;
++                }
++                if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) ||
++                    __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
++                    __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED)) break;
++                if (!__atomic_load_n(claim, __ATOMIC_RELAXED)) break;
++                __asm__ volatile("yield" ::: "memory");
++            } while (mach_absolute_time() < deadline);
++        }
++        /* Also close the gap between the initial lookup and acquiring a claim. */
++        b = find(m, h, va, pa, flags, gen);
++        if (b) {
++            __atomic_add_fetch(&m->jit_claim_hits, 1, __ATOMIC_RELAXED);
++            goto reuse;
++        }
++    }
+     /* Writes to this page must take the slow path from now on so we notice them:
+        before its code is read (so a write after that, or the IC IVAU after it,
+        invalidates what we make), and without the lock (it may scan every CPU's
+@@ -161,13 +193,18 @@
+     if (failed) goto flush_unlocked;
+     if (m->stats_interval) {
+         m->stats.translate_ticks += mach_absolute_time() - t0;
+-        m->stats.translated_insns += nb.ninsns;
++    }
++    /* Recheck before copying code or doing instruction-cache synchronization.
++       Another CPU publishing during emission need not consume our code space. */
++    if (m->jit_dedup && (b = find(m, h, va, pa, flags, gen))) {
++        __atomic_add_fetch(&m->jit_duplicate_emit, 1, __ATOMIC_RELAXED);
++        goto reuse;
+     }
+     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
+-    size_t used0 = m->jit.used;
++    uint32_t placed_words = hv_translate_placed_words();
+     if (hv_translate_place(m, &nb) != 0) { /* JIT region full: start over */
+         pthread_mutex_lock(&m->tr_mu);
+-        m->stats.flush_full++;
++        if (!m->flush_pending) m->stats.flush_full++;
+         goto flush;
+     }
+     if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
+@@ -185,18 +222,20 @@
+     b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until a flush) */
+     if (b) {
+         pthread_mutex_unlock(&m->tr_mu);
+-        jc[j].va = va, jc[j].b = b;
+-        return b;
++        __atomic_add_fetch(&m->jit_duplicate_place, 1, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&m->jit_duplicate_words, placed_words, __ATOMIC_RELAXED);
++        goto reuse;
+     }
+     if ((uint32_t)m->nblocks >= m->max_blocks || m->flush_pending) {
+-        m->stats.flush_full++;
++        if (!m->flush_pending) m->stats.flush_full++;
+         goto flush;
+     }
+     b = &m->blocks[m->nblocks];
+     *b = nb;
+     m->stats.translations++;
+     if (m->stats_interval) {
+-        m->stats.translated_words += m->jit.used - used0;
++        m->stats.translated_words += placed_words;
++        m->stats.translated_insns += nb.ninsns;
+         static uint64_t seen_va[1 << 18], seen_vapa[1 << 18]; /* was this code translated before? (hashed, so approximate) */
+         uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
+         uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
+@@ -209,10 +248,14 @@
+     b->next = m->hash[h];
+     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
+     pthread_mutex_unlock(&m->tr_mu);
++reuse:
++    if (claimed) __atomic_store_n(claim, 0, __ATOMIC_RELEASE);
++    jc[j].va = va, jc[j].b = b;
+     return b;
+ flush_unlocked:
+     pthread_mutex_lock(&m->tr_mu);
+ flush:
++    if (claimed) __atomic_store_n(claim, 0, __ATOMIC_RELEASE);
+     __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
+     pthread_mutex_unlock(&m->tr_mu);
+     hv_machine_kick_all(m);
+@@ -358,12 +401,12 @@
+     info_copy.op &= 0xff; /* the rest: hv_helper_thunk's refill flags */
+     const HvHelperInfo *info = &info_copy;
+     if (info->op < 12 && cpu->m->stats_interval) cpu->m->stats.helper[info->op]++;
+-    if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
++    if (cpu->m->stats_interval && cpu->m->stats_detail && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
+         reg_hist[(info->insn >> 5) & 0xffff] += info->op == HV_OP_MRS ? 1 : 1ull << 32;
+     switch (info->op) {
+     case HV_OP_MEM:
+         cpu->m->stat_slow_mem++;
+-        if (cpu->m->stats_interval) { /* --stats: which kinds of access take the slow path */
++        if (cpu->m->stats_interval && cpu->m->stats_detail) { /* --stats: which kinds of access take the slow path */
+             HvMemOp op;
+             if (hv_mem_decode(info->insn, &op) == 0 && op.kind < 12) cpu->m->stats.slow_kind[op.kind]++;
+         }
+@@ -584,7 +627,7 @@
+ }
+ 
+ static void print_stats(HvCpu *cpu, int force) {
+-    static uint64_t last_t, start_t;
++    static uint64_t last_t, start_t, last_instance;
+     /* This uses floating point, and the host FP registers hold the guest's state. */
+     hv_fp_leave(cpu);
+     uint64_t zero = 0;
+@@ -592,7 +635,12 @@
+     static HvStats last;
+     HvMachine *m = cpu->m;
+     uint64_t now = mach_absolute_time();
+-    if (!start_t) start_t = last_t = now;
++    if (last_instance != m->instance_id) {
++        last_instance = m->instance_id;
++        start_t = last_t = now;
++        memset(&last, 0, sizeof last);
++        memset(reg_hist, 0, sizeof reg_hist);
++    }
+     if (!force && now - last_t < (uint64_t)m->stats_interval * 24000000ull) {
+         hv_fp_enter(cpu);
+         return;
+@@ -609,7 +657,18 @@
+             100.0 * (double)(s->wfi_ticks - last.wfi_ticks) / (double)(now - last_t), RATE(block_flushes), RATE(flush_smc),
+             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)m->jit.used * 4 / (1 << 20), (unsigned long long)s->flush_full, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+             (unsigned long long)cpu->pc);
+-    {
++    fprintf(stderr, "  jit-dedup: avoided before emit %llu, after emit %llu, late duplicates %llu (%.2f MiB placed waste, cumulative); reserved %.1f MiB; detail %d\n",
++            (unsigned long long)__atomic_load_n(&m->jit_claim_hits, __ATOMIC_RELAXED),
++            (unsigned long long)__atomic_load_n(&m->jit_duplicate_emit, __ATOMIC_RELAXED),
++            (unsigned long long)__atomic_load_n(&m->jit_duplicate_place, __ATOMIC_RELAXED),
++            __atomic_load_n(&m->jit_duplicate_words, __ATOMIC_RELAXED) * 4.0 / (1 << 20),
++            (double)m->jit.used * 4 / (1 << 20), m->stats_detail);
++    if (!m->stats_detail) {
++        fprintf(stderr, "  light waits: tlbi acks %.0f/s %.1f%%, device lock %.0f/s %.1f%%, translation lock %.0f/s %.1f%% (of one CPU)\n",
++                RATE(syncs), RATE(sync_ticks) / 240000.0, RATE(dev_waits), RATE(dev_wait_ticks) / 240000.0,
++                RATE(tr_waits), RATE(tr_wait_ticks) / 240000.0);
++    }
++    if (m->stats_detail) {
+         double tot = 0;
+         for (int k = 0; k < 6; k++) tot += RATE(why[k]);
+         /* How much of the interval the CPU thread actually ran: below 100% means the host took it away. */
+@@ -645,12 +704,12 @@
+                     RATE(flush_checked), RATE(flush_check_entries), RATE(flush_check_bad), RATE(flush_check_af));
+         fprintf(stderr, "  cache drops/s: full %.0f, ASID %.0f, user VA %.0f, kernel VA %.0f, code %.0f (whole user half %.0f, filter full %.0f, big user range %.0f)\n", RATE(reset_why[0]),
+                 RATE(reset_why[1]), RATE(reset_why[2]), RATE(reset_why[3]), RATE(reset_why[4]), RATE(reset_why[5]), RATE(reset_why[6]), RATE(reset_why[7]));
+-        { /* block hash health: chain lengths and how much of it is stale */
++        if (m->stats_detail) { /* block hash health: chain lengths and how much of it is stale */
+             uint64_t used = 0, stale = 0, maxlen = 0, sumsq = 0;
+             uint32_t worst = 0;
+             for (uint32_t h = 0; h < HV_BLOCK_HASH; h++) {
+                 uint64_t len = 0;
+-                for (HvBlock *b = m->hash[h]; b; b = b->next) {
++                for (HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); b; b = b->next) {
+                     len++;
+                     if (b->ram->page_gen[b->pg] != b->gen) stale++;
+                 }
+@@ -662,7 +721,7 @@
+                     (unsigned long long)used, (unsigned long long)stale, (unsigned long long)maxlen,
+                     m->nblocks ? (double)sumsq / m->nblocks : 0.0);
+             int k = 0;
+-            for (HvBlock *b = m->hash[worst]; b && k < 6; b = b->next, k++)
++            for (HvBlock *b = __atomic_load_n(&m->hash[worst], __ATOMIC_ACQUIRE); b && k < 6; b = b->next, k++)
+                 fprintf(stderr, "    worst: va %llx pa %llx flags %x gen %u/%u\n", (unsigned long long)b->va,
+                         (unsigned long long)b->pa, b->flags, b->gen, b->ram->page_gen[b->pg]);
+         }
+@@ -751,7 +810,7 @@
+ #undef RATE
+     if (m->prof) print_profile(m);
+     /* The five busiest system registers or SYS operations (reads + writes) this interval. */
+-    for (int k = 0; k < 14; k++) {
++    for (int k = 0; m->stats_detail && k < 14; k++) {
+         uint64_t best = 0;
+         uint32_t bi = 0;
+         for (uint32_t r = 0; r < 65536; r++) {
+@@ -1099,7 +1158,7 @@
+         prev_b = b;
+         if (m->stats_interval) m->stats.why[why]++;
+         m->stats.recent[m->stats.nrecent++ & 15] = cpu->pc | cpu->el;
+-        if (why == 5 && m->stats_interval) {
++        if (why == 5 && m->stats_interval && m->stats_detail) {
+             int kind = 6;
+             /* A plain walk: fetching could raise an abort in the guest. */
+             HvWalk w;
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -27,6 +27,9 @@
+ void hv_set_host_thermal_pressure(int high) {
+     __atomic_store_n(&host_thermal_pressure, !!high, __ATOMIC_RELAXED);
+ }
++int hv_host_thermal_pressure(void) {
++    return __atomic_load_n(&host_thermal_pressure, __ATOMIC_RELAXED);
++}
+ static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY"};
+ 
+ static void knobs_init(void) {
+@@ -85,6 +88,10 @@
+         pthread_mutex_init(&m->percpu[i].req_mu, NULL);
+     }
+     m->locks_initialized = 1;
++    const char *dedup = getenv("HV_JIT_DEDUP");
++    m->jit_dedup = !dedup || atoi(dedup) != 0;
++    const char *detail = getenv("HV_STATS_DETAIL");
++    m->stats_detail = !detail || atoi(detail) != 0;
+     /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
+     hv_knob[HV_K_TLBT] = getenv("HV_TLBT") ? atoi(getenv("HV_TLBT")) : 1; /* table-major unless asked: 9-20% faster in 5 of 6 paired rounds of the mix */
+     hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
+@@ -265,7 +272,7 @@
+     }
+     int mode = hv_knob[HV_K_SYNCWAIT];
+     int sleep = mode == 2 ? __atomic_load_n(&host_thermal_pressure, __ATOMIC_RELAXED) : mode;
+-    int probed = !t0, probed_long = !t0;
++    int probed = !t0 || !mm->stats_detail, probed_long = !t0 || !mm->stats_detail;
+     if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
+     for (uint32_t spins = 0;; spins++) {
+         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -231,6 +231,9 @@
+ 
+     HvJitRegion jit;
+     HvBlock *hash[HV_BLOCK_HASH];
++    uint32_t jit_claims[1u << 16]; /* advisory per-hash translation claims, never a blocking lock */
++    int jit_dedup;
++    uint64_t jit_claim_hits, jit_duplicate_emit, jit_duplicate_place, jit_duplicate_words;
+     HvBlock *blocks;
+     int nblocks;
+     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
+@@ -297,6 +300,7 @@
+     pthread_mutex_t big_mu;
+     pthread_cond_t big_cv;
+     uint64_t big_next, big_serving;
++    int stats_detail;    /* full diagnostic scans, instruction classification and histograms */
+     int stats_interval;  /* seconds between --stats lines, 0 = off */
+     /* --profile: host PCs of the CPU thread sampled every millisecond, drained by the stats line. */
+     uint64_t *prof;
+@@ -390,6 +394,7 @@
+ int hv_knob_set(HvMachine *m, const char *name, int value);
+ /* HV_SYNC_WAIT=2 parks long acknowledgement waits only under reported host heat pressure. */
+ void hv_set_host_thermal_pressure(int high);
++int hv_host_thermal_pressure(void);
+ /* Debugging (HV_WATCH): which pages keep losing their translations. */
+ extern uint32_t *hv_smc_counts;
+ extern uint64_t *hv_smc_last;
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1988,7 +1988,7 @@
+         e->u_prev = e->u_live, e->u_live = 0;
+         uint32_t n0 = e->n;
+         ended = translate_one(e, code[i], pc);
+-        if (m->stats_interval) {
++        if (m->stats_interval && m->stats_detail) {
+             HvInsnKind k = hv_classify(code[i]);
+             m->stats.kind_insns[k & 15]++;
+             m->stats.kind_words[k & 15] += e->n - n0;
+@@ -2028,6 +2028,10 @@
+     return 0;
+ }
+ 
++uint32_t hv_translate_placed_words(void) {
++    return E.nhot + E.ncold + (hv_knob[HV_K_TEST1] & ~1u);
++}
++
+ uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
+ 
+ /* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
+--- a/core/translate.h
++++ b/core/translate.h
+@@ -40,6 +40,7 @@
+ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
+ int hv_translate_place(HvMachine *m, HvBlock *b);
+ uint32_t hv_translate_last_words(void);
++uint32_t hv_translate_placed_words(void);
+ 
+ int hv_branch_retarget(uint32_t *w, int64_t off);
+ 
+--- /dev/null
++++ b/devices/pvg_linear_layout.h
+@@ -0,0 +1,13 @@
++#ifndef HV_PVG_LINEAR_LAYOUT_H
++#define HV_PVG_LINEAR_LAYOUT_H
++#include <stdint.h>
++enum { HV_LINEAR_OK, HV_LINEAR_ROW, HV_LINEAR_ALIGNMENT, HV_LINEAR_BOUNDS };
++static inline int hv_linear_layout(uint64_t width, uint64_t height, uint64_t bpp,
++                                   uint64_t offset, uint64_t row, uint64_t length, uint64_t alignment) {
++    if (!bpp) return HV_LINEAR_OK; /* unknown format: preserve driver handling */
++    if (!width || !height || !row || width > row / bpp) return HV_LINEAR_ROW;
++    if (alignment && (row % alignment || offset % alignment)) return HV_LINEAR_ALIGNMENT;
++    if (offset > length || height > (length - offset) / row) return HV_LINEAR_BOUNDS;
++    return HV_LINEAR_OK;
++}
++#endif
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -190,7 +190,7 @@
+     NSMutableData *legacy_command_cache; /* separate from exec decoder storage */
+     BOOL perf_on;
+     os_unfair_lock perf_lock;
+-    HvPerfSample perf[15];
++    HvPerfSample perf[16];
+     _Atomic int queued_work;
+     double perf_latest_request, perf_last_presented;
+     dispatch_source_t perf_timer;
+@@ -226,6 +226,7 @@
+     uint64_t on_screen; /* the mapping showing */
+     _Atomic uint64_t gpu_frames;
+     dispatch_queue_t presenter;
++    MTLRenderPassDescriptor *present_pass; /* serial presenter only */
+     os_unfair_lock screen_lock; /* what to show, and the pointer as the presenter reads it */
+     id<MTLTexture> screen_tex;
+     BOOL screen_half, screen_dirty, presenter_running;
+@@ -281,17 +282,23 @@
+ 
+ /* Metal aborts the app, rather than failing, on a linear texture whose rows don't hold its width or don't fit the buffer.
+    A view the guest makes in another format, or a surface read with the wrong description, can ask for one. */
++#include "pvg_linear_layout.h"
+ static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, uint64_t offset, uint64_t row, NSUInteger length) {
+     NSUInteger bpp = pixel_bytes(t.pixelFormat);
+     if (!bpp) return YES; /* not checked: as before */
+     NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat];
+-    BOOL ok = row >= t.width * bpp && (!align || (row % align == 0 && offset % align == 0)) && offset + row * t.height <= length;
+-    if (!ok) {
+-        static int told;
+-        if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: a %lux%lu format %lu texture can't sit on rows of %llu bytes at %llu in %lu: left empty\n",
+-                                (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, row, offset, (unsigned long)length);
++    int status = hv_linear_layout(t.width, t.height, bpp, offset, row, length, align);
++    if (status != HV_LINEAR_OK) {
++        static unsigned told[4];
++        unsigned count = __atomic_add_fetch(&told[status], 1, __ATOMIC_RELAXED);
++        if (count <= 12 || (count & (count - 1)) == 0) {
++            static const char *reason[] = {"ok", "row", "alignment", "bounds"};
++            fprintf(stderr, "hengevm: pvg-metal: linear-layout %s count %u: %lux%lu format %lu row %llu offset %llu length %lu required-alignment %lu (alias not created)\n",
++                    reason[status], count, (unsigned long)t.width, (unsigned long)t.height,
++                    (unsigned long)t.pixelFormat, row, offset, (unsigned long)length, (unsigned long)align);
++        }
+     }
+-    return ok;
++    return status == HV_LINEAR_OK;
+ }
+ 
+ static double now_seconds(void) {
+@@ -300,8 +307,8 @@
+ 
+ enum { PF_WORKER, PF_DEPTH, PF_INFLIGHT, PF_EXEC, PF_MAP, PF_SURFACE, PF_SUBMIT,
+        PF_GPU, PF_GPU_LATENCY, PF_READBACK, PF_REQUEST, PF_DRAWABLE, PF_NIL,
+-       PF_PRESENT_GPU, PF_FRAME_INTERVAL, PF_COUNT };
+-_Static_assert(PF_COUNT == 15, "PVG metrics count");
++       PF_PRESENT_GPU, PF_FRAME_INTERVAL, PF_REQUEST_PRESENT, PF_COUNT };
++_Static_assert(PF_COUNT == 16, "PVG metrics count");
+ 
+ static void perf_value(HvReplay *r, unsigned metric, uint64_t value) {
+     if (!r->perf_on) return;
+@@ -325,7 +332,7 @@
+ static void perf_report(HvReplay *r) {
+     static const char *names[PF_COUNT] = {"worker-wait","queue-depth","inflight","exec-cpu","map-refresh",
+         "IOSurface-upload","commit-cpu","gpu-run","gpu-submit-to-done","IOSurface-readback","screen-request",
+-        "drawable-wait","nil-drawable","present-gpu","present-interval"};
++        "drawable-wait","nil-drawable","present-gpu","present-interval","request-to-present-callback"};
+     HvPerfSample samples[PF_COUNT];
+     os_unfair_lock_lock(&r->perf_lock);
+     memcpy(samples, r->perf, sizeof samples);
+@@ -2763,6 +2770,10 @@
+         BOOL same_target = layer_generation == generation && layer == target;
+         BOOL same_size = screen_w == W && screen_h == H;
+         if (same_target && same_size) {
++            if (perf_on && perf_latest_request > 0) {
++                requested = perf_latest_request;
++                perf_latest_request = 0;
++            }
+             screen_dirty = NO;
+             drawable_retry_deadline = 0;
+         }
+@@ -2774,11 +2785,13 @@
+             continue;
+         }
+         id<MTLCommandBuffer> cb = [queue commandBuffer];
+-        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++        if (!present_pass) present_pass = [MTLRenderPassDescriptor renderPassDescriptor];
++        MTLRenderPassDescriptor *pass = present_pass;
+         pass.colorAttachments[0].texture = drawable.texture;
+         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+         id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
++        pass.colorAttachments[0].texture = nil; /* don't retain the drawable in the reusable descriptor */
+         [e setRenderPipelineState:half ? linear_pipe : screen_pipe];
+         float rect[4] = {-1, -1, 2, 2};
+         [e setVertexBytes:rect length:sizeof rect atIndex:0];
+@@ -2835,6 +2848,8 @@
+                         perf_elapsed(self, PF_PRESENT_GPU, done.GPUStartTime, done.GPUEndTime);
+                 }];
+                 [drawable addPresentedHandler:^(id<MTLDrawable> shownDrawable) {
++                    if (shownDrawable.presentedTime > 0 && requested > 0)
++                        perf_elapsed(self, PF_REQUEST_PRESENT, requested, now_seconds());
+                     perf_presented(self, shownDrawable.presentedTime);
+                 }];
+             }
+--- /dev/null
++++ b/host/kick_policy.h
+@@ -0,0 +1,10 @@
++#ifndef HV_KICK_POLICY_H
++#define HV_KICK_POLICY_H
++/* Only periodic polling changes: IRQs, IPI, timers, TLBI and explicit wakes
++ * retain their existing direct paths. Never slow the big-lock handover. */
++static inline unsigned hv_kick_interval(unsigned cadence, int big_lock, int hot) {
++    if (big_lock) return 1000;
++    if (hot && cadence < 2000) return 2000;
++    return cadence;
++}
++#endif
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -373,24 +373,32 @@
+     machine_created = 0;
+ }
+ 
++#include "kick_policy.h"
++
+ static void *kicker_thread(void *unused) {
+     (void)unused;
+-    unsigned elapsed = 0;
++    uint64_t last_sweep = mach_absolute_time();
+     const char *setting = getenv("HV_KICK_US");
+     unsigned cadence = setting && !strcmp(setting, "2000") ? 2000 :
+                        setting && !strcmp(setting, "4000") ? 4000 : 1000;
+-    fprintf(stderr, "hengevm: kicker %u us (big-lock 1000 us, full sweep 16000 us)\n", cadence);
++    const char *thermal = getenv("HV_THERMAL_KICK");
++    int adaptive = thermal && !strcmp(thermal, "1");
++    unsigned previous = 0;
++    fprintf(stderr, "hengevm: kicker %u us (big-lock 1000 us, full sweep 16000 us, thermal %d)\n", cadence, adaptive);
+     while (!atomic_load(&kicker_stopped)) {
+-        unsigned interval = m.big_lock_on ? 1000 : cadence;
++        unsigned interval = hv_kick_interval(cadence, m.big_lock_on, adaptive && hv_host_thermal_pressure());
++        if (interval != previous) {
++            fprintf(stderr, "hengevm: kicker active %u us\n", interval);
++            previous = interval;
++        }
+         usleep(interval);
+         if (atomic_load(&kicker_stopped)) break;
+-        elapsed += interval;
+-        if (m.big_lock_on || elapsed >= 16000) {
+-            elapsed = 0;
++        uint64_t now = mach_absolute_time();
++        if (m.big_lock_on || now - last_sweep >= 24ull * 16000) {
++            last_sweep = now;
+             hv_machine_kick_all(&m);
+             continue;
+         }
+-        uint64_t now = mach_absolute_time();
+         int kicked_any = 0;
+         if (m.cpus[0] && __atomic_load_n(&m.percpu[0].active, __ATOMIC_RELAXED)) {
+             __atomic_store_n(&m.cpus[0]->exit_req, 1, __ATOMIC_SEQ_CST);
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -11,6 +11,8 @@
+     static let pCoreQosKey = "henge.perf.pCoreQos"
+     static let kickIntervalKey = "henge.perf.kickInterval"
+     static let drawableCountKey = "henge.perf.drawableCount"
++    static let thermalKickKey = "henge.perf.thermalKick"
++    static let largeCacheExperimentKey = "henge.perf.largeCacheExperiment"
+     static let cpuProfileKey = "henge.perf.cpuProfile"
+     static let metalProfileKey = "henge.perf.metalProfile"
+     static let compactJitMetadataKey = "henge.perf.compactJitMetadata"
+@@ -24,6 +26,9 @@
+         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
+         "HV_QOS": "init",      // leave interactive priority to input and presentation by default
+         "HV_KICK_US": "1000",
++        "HV_THERMAL_KICK": "1",
++        "HV_JIT_DEDUP": "1",
++        "HV_STATS_DETAIL": "0",
+         "HV_PVG_DRAWABLES": "3",
+         "HV_PVG_PERF": "0",
+         "HV_STATS": "0",       // detailed CPU/MMU profiling adds work per event; opt in via henge-env.txt
+@@ -51,8 +56,6 @@
+ #if os(iOS)
+         if d.bool(forKey: wfiSpinKey) {
+             env["HV_WFI_SPIN"] = "50"
+-        } else if d.object(forKey: wfiSpinKey) == nil {
+-            env["HV_WFI_SPIN"] = "20"
+         }
+         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
+         else if d.object(forKey: fastFlushKey) == nil { env["HV_FLUSH"] = "1" }
+@@ -64,6 +67,7 @@
+         if [1000, 2000, 4000].contains(d.integer(forKey: kickIntervalKey)) {
+             env["HV_KICK_US"] = String(d.integer(forKey: kickIntervalKey))
+         }
++        if (d.object(forKey: thermalKickKey) as? Bool) == false { env["HV_THERMAL_KICK"] = "0" }
+         if d.integer(forKey: drawableCountKey) == 2 { env["HV_PVG_DRAWABLES"] = "2" }
+         if d.bool(forKey: cpuProfileKey) { env["HV_STATS"] = "5" }
+         if d.bool(forKey: metalProfileKey) { env["HV_PVG_PERF"] = "1" }
+--- a/ios/Henge/JIT/JITBootstrap.swift
++++ b/ios/Henge/JIT/JITBootstrap.swift
+@@ -82,11 +82,17 @@
+         let stored = UserDefaults.standard.object(forKey: codeCacheKey) as? Int
+         let rawChoice = stored ?? defaultCodeCacheMB
+         let chosen: Int
+-        if physMB < 10_000 && rawChoice > 1024 {
+-            HengeLog.log("jit", "capping stored codeCacheMB \(rawChoice) -> 1024 MB on \(physMB) MiB host to balance JIT capacity and guest RAM")
+-            chosen = 1024
+-        } else {
+-            chosen = rawChoice
++        let compact = (UserDefaults.standard.object(forKey: EngineTuning.compactJitMetadataKey) as? Bool) ?? (physMB < 10_000)
++        let largeExperiment = UserDefaults.standard.bool(forKey: EngineTuning.largeCacheExperimentKey)
++        let inLiveContainer = Bundle.main.bundleIdentifier?.lowercased().contains("livecontainer") == true
++        let allowLarger = largeExperiment && physMB >= 7_000 && !inLiveContainer &&
++            compact && Entitlements.memoryLimitAtLaunch >= (5_500 << 20)
++        let cap = physMB < 10_000 ? (allowLarger ? 1536 : 1024) : 1792
++        chosen = min(rawChoice, cap)
++        if chosen != rawChoice {
++            HengeLog.log("jit", "capping stored codeCacheMB \(rawChoice) -> \(chosen) MB on \(physMB) MiB host")
++        } else if physMB < 10_000 && chosen > 1024 {
++            HengeLog.log("jit", "experimental \(chosen) MB cache on 8 GB host: reduce guest RAM before boot")
+         }
+         switch chosen {
+         case 1792: return 1792 << 20
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -23,6 +23,8 @@
+     @AppStorage(TrackpadTouchMode.storageKey) private var sillTouchMode = TrackpadTouchMode.trackpad.rawValue
+     @AppStorage(EngineTuning.kickIntervalKey) private var kickInterval = 1000
+     @AppStorage(EngineTuning.drawableCountKey) private var drawableCount = 3
++    @AppStorage(EngineTuning.thermalKickKey) private var thermalKick = true
++    @AppStorage(EngineTuning.largeCacheExperimentKey) private var largeCacheExperiment = false
+     @AppStorage(EngineTuning.cpuProfileKey) private var cpuProfile = false
+     @AppStorage(EngineTuning.metalProfileKey) private var metalProfile = false
+     @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
+@@ -167,9 +169,10 @@
+                         Text("3 (original)").tag(3)
+                         Text("2 (low latency)").tag(2)
+                     }
+-                    Toggle("CPU profiling (5 s)", isOn: $cpuProfile)
++                    Toggle("Adaptive thermal polling", isOn: $thermalKick)
++                    Toggle("Light CPU profiling (5 s)", isOn: $cpuProfile)
+                     Toggle("Metal profiling (5 s)", isOn: $metalProfile)
+-                    Text("Applies on the next Mac boot. Disable profiling for normal use. If timing or rendering regresses, restore 1 ms and 3 drawables.")
++                    Text("Applies on the next Mac boot. Disable profiling for normal use. If timing or rendering regresses, disable adaptive polling and restore 1 ms and 3 drawables.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle(L10n.text("Boost Virtual CPU Scheduling Priority"), isOn: $pCoreQos)
+                     Toggle(L10n.text("Faster Virtual Disk Writes"), isOn: $fastFlush)
+@@ -183,6 +186,11 @@
+                         Text("1.5 GB").tag(1536)
+                         Text("1.75 GB").tag(1792)
+                     }
++                    if ProcessInfo.processInfo.physicalMemory < (10_000 << 20) {
++                        Toggle("Allow larger JIT cache on 8 GB devices (experimental)", isOn: $largeCacheExperiment)
++                        Text("Keep 1 GB for normal use. To test 1.25–1.5 GB, enable compact metadata and reduce guest RAM to 4 GB first. Restart the app (not just macOS); larger caches may cause memory-pressure termination.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
+                     Text(L10n.text("A larger code cache reduces recompilation and improves smoothness (requires restarting iDream); lower this if JIT fails to enable on lower-memory devices."))
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle(isOn: $compactJitMetadata) {
+--- /dev/null
++++ b/tests/test_271_policy.c
+@@ -0,0 +1,18 @@
++#include <assert.h>
++#include <stdint.h>
++#include "../host/kick_policy.h"
++#include "../devices/pvg_linear_layout.h"
++int main(void) {
++    assert(hv_kick_interval(1000, 0, 0) == 1000);
++    assert(hv_kick_interval(1000, 0, 1) == 2000);
++    assert(hv_kick_interval(4000, 0, 1) == 4000);
++    assert(hv_kick_interval(4000, 1, 1) == 1000);
++    assert(hv_linear_layout(36,32,4,0,160,16384,64) == HV_LINEAR_ALIGNMENT);
++    assert(hv_linear_layout(36,32,4,0,192,16384,64) == HV_LINEAR_OK);
++    assert(hv_linear_layout(36,32,4,0,128,16384,64) == HV_LINEAR_ROW);
++    assert(hv_linear_layout(36,32,4,0,192,1024,64) == HV_LINEAR_BOUNDS);
++    assert(hv_linear_layout(UINT64_MAX,1,4,0,64,1024,64) == HV_LINEAR_ROW);
++    assert(hv_linear_layout(1,UINT64_MAX,4,0,64,1024,64) == HV_LINEAR_BOUNDS);
++    assert(hv_linear_layout(1,1,4,UINT64_MAX-63,64,1024,64) == HV_LINEAR_BOUNDS);
++    return 0;
++}
+--- a/tests/test_engine_tuning.swift
++++ b/tests/test_engine_tuning.swift
+@@ -41,6 +41,14 @@
+         expect(environment("HV_KICK_US") == "1000", "Default kicker unchanged")
+         expect(environment("HV_PVG_DRAWABLES") == "3", "Default display unchanged")
+         expect(environment("HV_PVG_PERF") == "0", "Profiling is opt-in")
++        expect(environment("HV_THERMAL_KICK") == "1", "Adaptive thermal polling is on")
++        expect(environment("HV_STATS_DETAIL") == "0", "Avoid expensive full scans by default")
++        expect(environment("HV_JIT_DEDUP") == "1", "Advisory translation deduplication is on")
++        expect(environment("HV_WFI_SPIN") == "0", "Idle sleep is the default")
++        preferences.set(false, forKey: EngineTuning.thermalKickKey)
++        EngineTuning.apply(defaults: preferences, documents: documents)
++        expect(environment("HV_THERMAL_KICK") == "0", "Thermal adaptation can be disabled")
++        preferences.removeObject(forKey: EngineTuning.thermalKickKey)
+         preferences.set(2000, forKey: EngineTuning.kickIntervalKey)
+         preferences.set(2, forKey: EngineTuning.drawableCountKey)
+         preferences.set(true, forKey: EngineTuning.cpuProfileKey)
