@@ -1,7 +1,7 @@
 name: iDream M1 performance TIPA
 on:
   push:
-    branches: [work/idream-m1-performance]
+    branches: [work/idream-m1-271]
 permissions:
   contents: read
 
@@ -42,6 +42,8 @@ jobs:
           git apply ../patches/idream/268-jit.patch
           git apply --check ../patches/idream/270-performance.patch
           git apply ../patches/idream/270-performance.patch
+          git apply --check ../patches/idream/271-log-tuning.patch
+          git apply ../patches/idream/271-log-tuning.patch
           git diff --check
           xcrun swiftc -frontend -parse ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift
       - name: Test engine settings and PVG helpers
@@ -50,8 +52,19 @@ jobs:
           make test-engine-tuning
           xcrun clang -std=c11 -Wall -Wextra -Werror tests/test_pvg_perf.c -o /tmp/test_pvg_perf
           /tmp/test_pvg_perf
+          xcrun clang -std=c11 -Wall -Wextra -Werror tests/test_271_policy.c -o /tmp/test_271_policy
+          /tmp/test_271_policy
           git diff --check
           xcrun swiftc -frontend -parse ios/Henge/JIT/JITBootstrap.swift
+
+      - name: Test JIT and MMU
+        working-directory: Henge
+        run: |
+          make build/test_jit build/test_mmu build/test_jit_metadata
+          ulimit -s 65520
+          build/test_jit
+          build/test_mmu
+          build/test_jit_metadata
 
       # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
       # StikJIT.xcframework (vendored in Husk's repo, comes with checkout),
@@ -121,7 +134,7 @@ jobs:
         working-directory: Henge
         run: |
           VERSION=0.0.4
-          BUILD_NUM=270
+          BUILD_NUM=271
           for PLIST in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
             /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$PLIST"
@@ -134,8 +147,9 @@ jobs:
       - name: Upload iDream IPA and version notes
         uses: actions/upload-artifact@v4
         with:
-          name: iDream-M1-270-tipa-${{ github.sha }}
+          name: iDream-M1-271-tipa-${{ github.sha }}
           path: |
             iDream-Releases/**/*.tipa
             iDream-Releases/**/README.md
           if-no-files-found: error
+
