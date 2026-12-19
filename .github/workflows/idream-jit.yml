@@ -1,0 +1,131 @@
+name: iDream native JIT TIPA
+on:
+  push:
+    branches: [idream-jit-268]
+permissions:
+  contents: read
+
+env:
+  HUSK: ${{ github.workspace }}/Husk
+  HENGE_RELEASE_ROOT: ${{ github.workspace }}/iDream-Releases
+  # The Makefile takes its slirp headers from IOS_DEPS, not HUSK:
+  #   IOS_DEPS ?= $(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot
+  # (HUSK is only read by ios/scripts/fetch_deps.sh.)
+  IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
+
+jobs:
+  build:
+    # Xcode 27 image (arm64, GA since Oct 2026). Plain `xcode-27` is a standard
+    # runner, so it's free on public repos; `xcode-27-xlarge` is a paid larger
+    # runner. Table: https://github.com/actions/runner-images#available-images
+    runs-on: xcode-27
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: patches
+          persist-credentials: false
+      - name: Check out iDream 268
+        uses: actions/checkout@v4
+        with:
+          repository: JacobSalih/iDream
+          ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
+          persist-credentials: false
+          path: Henge
+          fetch-depth: 0
+
+      - name: Apply native JIT fix
+        working-directory: Henge
+        run: |
+          git apply --check ../patches/idream/268-jit.patch
+          git apply ../patches/idream/268-jit.patch
+          git diff --check
+          xcrun swiftc -frontend -parse ios/Henge/JIT/JITBootstrap.swift
+
+      # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
+      # StikJIT.xcframework (vendored in Husk's repo, comes with checkout),
+      # libhusk_rppairing.a (scripts/build_rppairing_ios.sh) and the
+      # libslirp/glib/intl/pcre2 static libs (scripts/build_ios.sh).
+      - name: Check out Husk
+        uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Husk
+          persist-credentials: false
+          path: Husk
+
+      - name: Cache Husk's sources and prebuilt iOS pieces
+        uses: actions/cache@v4
+        with:
+          path: |
+            Husk/third_party/build
+            Husk/build
+          key: husk-ios-arm64-${{ hashFiles('Husk/scripts/build_ios.sh', 'Husk/scripts/fetch_sources.sh') }}
+
+      - name: Install build tools
+        run: |
+          set -euxo pipefail
+          brew install xcodegen meson ninja pkg-config
+          # Runner images ship rustup; add the iOS target if it's missing.
+          rustup target add aarch64-apple-ios || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            rustup target add aarch64-apple-ios
+          }
+
+      # build_ios.sh builds from third_party/build/<name>; the sources are
+      # fetched by fetch_sources.sh, which Husk's own ci_build.sh runs first.
+      - name: Fetch Husk's third-party sources
+        working-directory: Husk
+        run: bash scripts/fetch_sources.sh
+
+      # Only these three sysroot pieces are needed: libffi (a glib dep),
+      # glib (whose meson subprojects also produce libpcre2-8 and libintl),
+      # and libslirp (the guest network). Skip Husk's pixman/libucontext/qemu
+      # stages entirely: that's the Android emulator, minutes instead of an
+      # hour-plus.
+      - name: Build the iOS libraries needed for iDream
+        working-directory: Husk
+        run: bash scripts/build_ios.sh libffi glib libslirp
+
+      - name: Build Husk's on-device pairing library
+        working-directory: Husk
+        run: bash scripts/build_rppairing_ios.sh
+
+      - name: Restore executable permissions on scripts
+        working-directory: Henge
+        run: find . -name "*.sh" -exec chmod +x {} +
+
+      - name: Copy prebuilt deps into Henge
+        working-directory: Henge
+        run: zsh ios/scripts/fetch_deps.sh
+
+      - name: Build the restore stack (libirecovery, usbmuxd, idevicerestore)
+        working-directory: Henge
+        run: zsh tools/build_ios_restore.sh
+
+      - name: Build the engine
+        working-directory: Henge
+        run: make ios-lib
+
+      - name: Set test version
+        working-directory: Henge
+        run: |
+          VERSION=0.0.4
+          BUILD_NUM=269
+          for PLIST in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$PLIST"
+          done
+
+      - name: Package IPA
+        working-directory: Henge
+        run: zsh ios/scripts/package_ipa.sh --trollstore
+
+      - name: Upload iDream IPA and version notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: iDream-tipa-${{ github.sha }}
+          path: |
+            iDream-Releases/**/*.tipa
+            iDream-Releases/**/README.md
+          if-no-files-found: error
