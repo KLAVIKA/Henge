@@ -1,0 +1,50 @@
+name: Build unmodified upstream Henge
+on:
+  push:
+    branches: [build/official-86c81d0]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - name: Check out exact official source
+        uses: actions/checkout@v4
+        with:
+          ref: 86c81d05745541f23ee6d1bc8c253d2c689aa5ba
+          path: Henge
+      - name: Verify official checkout
+        working-directory: Henge
+        run: |
+          test "$(git rev-parse HEAD)" = "86c81d05745541f23ee6d1bc8c253d2c689aa5ba"
+          test -z "$(git status --porcelain)"
+          xcodebuild -version
+      - name: Run upstream build script
+        working-directory: Henge
+        env:
+          BITRISE_SOURCE_DIR: ${{ github.workspace }}/Henge
+          BITRISE_DEPLOY_DIR: ${{ github.workspace }}/out
+        run: bash ci/build-bitrise.sh
+      - name: Package official TrollStore build
+        working-directory: Henge
+        run: |
+          mkdir -p "$HOME/Desktop"
+          zsh ios/scripts/package_ipa.sh --trollstore
+          test -s "$HOME/Desktop/Henge.tipa"
+      - name: Upload official packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: Henge-official-86c81d0
+          path: |
+            ~/Desktop/Henge.ipa
+            ~/Desktop/Henge.tipa
+          if-no-files-found: error
+      - name: Upload build log if compilation fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Henge-official-build-log
+          path: Henge/ios/build/DerivedData.buildlog
+          if-no-files-found: ignore
