@@ -48,3 +48,5 @@ jobs:
           name: Henge-official-build-log
           path: Henge/ios/build/DerivedData.buildlog
           if-no-files-found: ignore
+
+# Retry the official build after Actions was re-enabled.
