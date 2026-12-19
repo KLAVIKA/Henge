@@ -1,0 +1,502 @@
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -75,6 +75,7 @@
+ #include "pvg_lite.h"
+ #include "pvg_page_runs.h"
+ #include "pvg_command_copy.h"
++#include "pvg_perf.h"
+ #define HV_PVG_DEFINE_OBJECT_TABLE
+ #include "pvg_object_table.h"
+ #include "metallib.h"
+@@ -177,7 +178,8 @@
+     NSMutableDictionary<NSString *, NSNumber *> *planar_uses; /* mappings using each: the entry goes with the last one */
+     NSMutableDictionary<NSString *, NSMutableData *> *planar_hashes; /* and what its planes held when last copied */
+     NSMutableSet<NSString *> *complaints;
+-    uint64_t execs, draws, failed, heap_bytes, synced, remaps;
++    uint64_t execs, draws, heap_bytes, synced, remaps;
++    _Atomic uint64_t failed;
+     /* Work the GPU has not finished. Stamps are given back in the order they came: the
+        GPU's completion handlers run in the order of commit. */
+     _Atomic int inflight;
+@@ -185,6 +187,14 @@
+     dispatch_group_t completions;
+     id<MTLCommandBuffer> last_cb;
+     NSMutableData *command_cache; /* serial worker only */
++    NSMutableData *legacy_command_cache; /* separate from exec decoder storage */
++    BOOL perf_on;
++    os_unfair_lock perf_lock;
++    HvPerfSample perf[15];
++    _Atomic int queued_work;
++    double perf_latest_request, perf_last_presented;
++    dispatch_source_t perf_timer;
++    NSUInteger drawable_count;
+     double encode_time, gpu_wait_time;
+     BOOL pipeline_set; /* in the open encoder */
+     BOOL tess_factors; /* so is a tessellation factor buffer */
+@@ -288,6 +298,54 @@
+     return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC) * 1e-9;
+ }
+ 
++enum { PF_WORKER, PF_DEPTH, PF_INFLIGHT, PF_EXEC, PF_MAP, PF_SURFACE, PF_SUBMIT,
++       PF_GPU, PF_GPU_LATENCY, PF_READBACK, PF_REQUEST, PF_DRAWABLE, PF_NIL,
++       PF_PRESENT_GPU, PF_FRAME_INTERVAL, PF_COUNT };
++_Static_assert(PF_COUNT == 15, "PVG metrics count");
++
++static void perf_value(HvReplay *r, unsigned metric, uint64_t value) {
++    if (!r->perf_on) return;
++    os_unfair_lock_lock(&r->perf_lock);
++    hv_perf_add(&r->perf[metric], value);
++    os_unfair_lock_unlock(&r->perf_lock);
++}
++static void perf_elapsed(HvReplay *r, unsigned metric, double start, double end) {
++    if (r->perf_on && end >= start) perf_value(r, metric, (uint64_t)((end - start) * 1e6));
++}
++static void perf_presented(HvReplay *r, double timestamp) {
++    if (!r->perf_on || timestamp <= 0) return;
++    os_unfair_lock_lock(&r->perf_lock);
++    if (timestamp > r->perf_last_presented) {
++        if (r->perf_last_presented > 0)
++            hv_perf_add(&r->perf[PF_FRAME_INTERVAL], (uint64_t)((timestamp - r->perf_last_presented) * 1e6));
++        r->perf_last_presented = timestamp;
++    }
++    os_unfair_lock_unlock(&r->perf_lock);
++}
++static void perf_report(HvReplay *r) {
++    static const char *names[PF_COUNT] = {"worker-wait","queue-depth","inflight","exec-cpu","map-refresh",
++        "IOSurface-upload","commit-cpu","gpu-run","gpu-submit-to-done","IOSurface-readback","screen-request",
++        "drawable-wait","nil-drawable","present-gpu","present-interval"};
++    HvPerfSample samples[PF_COUNT];
++    os_unfair_lock_lock(&r->perf_lock);
++    memcpy(samples, r->perf, sizeof samples);
++    memset(r->perf, 0, sizeof r->perf);
++    os_unfair_lock_unlock(&r->perf_lock);
++    for (unsigned i = 0; i < PF_COUNT; i++) {
++        HvPerfSample *s = &samples[i];
++        if (!s->count) continue;
++        if (i == PF_DEPTH || i == PF_INFLIGHT || i == PF_NIL) {
++            fprintf(stderr, "hengevm: pvg-perf %s n=%llu mean=%.2f max=%llu\n", names[i],
++                (unsigned long long)s->count, (double)s->sum/s->count, (unsigned long long)s->max);
++        } else {
++            fprintf(stderr, "hengevm: pvg-perf %s n=%llu total=%.2f mean=%.3f max=%.3f p50<=%.3f p95<=%.3f p99<=%.3f ms\n",
++                names[i], (unsigned long long)s->count, s->sum/1000.0, (double)s->sum/s->count/1000.0,
++                s->max/1000.0, hv_perf_percentile(s,50)/1000.0, hv_perf_percentile(s,95)/1000.0,
++                hv_perf_percentile(s,99)/1000.0);
++        }
++    }
++}
++
+ /* How the half-float display surface is shown. WindowServer writes DISPLAY-ENCODED values there (extended sRGB: the guest's gray 128 is
+    0.502, measured with the colour probe), so mode 0 passes them through. Mode 1 treats them as LINEAR light and applies the sRGB encode,
+    which is what this code did before (and was only right for a linear display profile such as ACES CG Linear: with every other profile
+@@ -898,8 +956,7 @@
+             uint64_t dst_row = s->plane_row[i], dst_off = s->plane_from[i];
+             if (!src || !dst_row || dst_off > s->alloc || rows > (s->alloc - dst_off) / dst_row) continue;
+             size_t bytes = MIN((size_t)dst_row, src_row);
+-            for (size_t y = 0; y < rows; y++)
+-                memcpy(to + dst_off + y * dst_row, src + y * src_row, bytes);
++            hv_pvg_copy_rows(to + dst_off, dst_row, src, src_row, rows, bytes);
+             have[i] = hash_bytes(to + dst_off, plane_bytes(s, i));
+         }
+     } else {
+@@ -979,8 +1036,7 @@
+             uint64_t src_row = s->plane_row[i], src_off = s->plane_from[i];
+             if (!dst || !src_row || src_off > s->alloc || rows > (s->alloc - src_off) / src_row) continue;
+             size_t bytes = MIN((size_t)src_row, dst_row);
+-            for (size_t y = 0; y < rows; y++)
+-                memcpy(dst + y * dst_row, from + src_off + y * src_row, bytes);
++            hv_pvg_copy_rows(dst, dst_row, from + src_off, src_row, rows, bytes);
+         }
+     } else {
+         uint8_t *base = IOSurfaceGetBaseAddress(s->iosurface);
+@@ -2204,14 +2260,23 @@
+     static int sync = -1; /* HV_PVG_SYNC: wait for the GPU after every batch */
+     if (sync < 0) sync = getenv("HV_PVG_SYNC") != NULL;
+     HvPvgLite *l = lite;
+-    atomic_fetch_add(&inflight, 1);
++    int pending = atomic_fetch_add(&inflight, 1) + 1;
++    double submitted = perf_on ? now_seconds() : 0;
++    if (perf_on) perf_value(self, PF_INFLIGHT, (uint64_t)pending);
+     dispatch_group_enter(completions);
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        double completed = self->perf_on ? now_seconds() : 0;
++        if (self->perf_on) {
++            if (done.GPUStartTime > 0 && done.GPUEndTime >= done.GPUStartTime)
++                perf_elapsed(self, PF_GPU, done.GPUStartTime, done.GPUEndTime);
++            perf_elapsed(self, PF_GPU_LATENCY, submitted, completed);
++        }
+         if (done.error) {
+             self->failed++;
+             fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
+         }
+         for (NSArray *pair in readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
++        if (self->perf_on && readback.count) perf_elapsed(self, PF_READBACK, completed, now_seconds());
+         if (complete) hv_pvg_lite_complete(l, ch, stamp);
+         atomic_fetch_sub(&self->inflight, 1);
+         dispatch_group_leave(self->completions);
+@@ -2252,8 +2317,16 @@
+         HvObject *o = [self object:res[i * 2] task:task];
+         if (i < 128) res_objs[i] = o;
+         if (!o) continue;
+-        if (o->mapped) refresh_pages(self, task, o);
+-        if (o->surface) sync_iosurface(o->surface);
++        if (o->mapped) {
++            double t = perf_on ? now_seconds() : 0;
++            refresh_pages(self, task, o);
++            if (perf_on) perf_elapsed(self, PF_MAP, t, now_seconds());
++        }
++        if (o->surface) {
++            double t = perf_on ? now_seconds() : 0;
++            sync_iosurface(o->surface);
++            if (perf_on) perf_elapsed(self, PF_SURFACE, t, now_seconds());
++        }
+         if (tally && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
+             static uint32_t seen[256];
+             uint32_t f = res[i * 2 + 1] & 0xff, key = res[i * 2] & 0xff;
+@@ -2379,6 +2452,10 @@
+     [self commit:cb channel:ch stamp:stamp complete:YES readback:readback];
+     double t2 = now_seconds();
+     encode_time += t1 - t_begin, gpu_wait_time += t2 - t1;
++    if (perf_on) {
++        perf_elapsed(self, PF_EXEC, t_begin, t1);
++        perf_elapsed(self, PF_SUBMIT, t1, t2);
++    }
+     if (++execs % 2000 == 0) {
+         static double t0;
+         if (!t0) t0 = now_seconds();
+@@ -2530,7 +2607,7 @@
+         target.pixelFormat = MTLPixelFormatBGRA8Unorm;
+         target.framebufferOnly = !(getenv("HV_PVG_GPU_TEST") || getenv("HV_COLOR_PROBE")); /* the probe copies the drawable out */
+         target.allowsNextDrawableTimeout = YES;
+-        target.maximumDrawableCount = 3;
++        target.maximumDrawableCount = drawable_count;
+         [CATransaction commit];
+         prepared_layer = target;
+         fprintf(stderr, "hengevm: pvg-metal: half-float display surfaces are shown %s (HV_PVG_HALF=%s)\n",
+@@ -2546,7 +2623,10 @@
+ - (void)kickPresenter:(BOOL)fresh {
+     /* screen_lock held */
+     if (atomic_load(&stopping)) return;
+-    if (fresh) screen_requests++;
++    if (fresh) {
++        screen_requests++;
++        if (perf_on) perf_latest_request = now_seconds();
++    }
+     if (presenter_running || !layer || !screen_tex || drawable_retry_pending) return;
+     if (drawable_retry_cooldown) {
+         double delay = drawable_retry_cooldown - now_seconds();
+@@ -2617,11 +2697,14 @@
+         screen_dirty = NO;
+         CAMetalLayer *target = layer; // retained across nextDrawable and a concurrent disconnect
+         uint64_t generation = layer_generation, requests = screen_requests;
++        double requested = perf_latest_request;
++        perf_latest_request = 0;
+         id<MTLTexture> tex = screen_tex, ctex = cursor_tex;
+         BOOL half = screen_half, shown = cursor_shown;
+         uint32_t W = screen_w, H = screen_h, cw0 = cursor_w, ch0 = cursor_h;
+         int hx = cursor_hot_x, hy = cursor_hot_y;
+         os_unfair_lock_unlock(&screen_lock);
++        if (perf_on && requested > 0) perf_elapsed(self, PF_REQUEST, requested, now_seconds());
+         if (![self prepareScreenForLayer:target]) {
+             os_unfair_lock_lock(&screen_lock);
+             BOOL changed = layer_generation != generation;
+@@ -2637,8 +2720,11 @@
+             target.drawableSize = want;
+             [CATransaction commit];
+         }
++        double drawable_start = perf_on ? now_seconds() : 0;
+         id<CAMetalDrawable> drawable = [target nextDrawable]; /* the wait is here */
++        if (perf_on) perf_elapsed(self, PF_DRAWABLE, drawable_start, now_seconds());
+         if (!drawable) {
++            if (perf_on) perf_value(self, PF_NIL, 1);
+             os_unfair_lock_lock(&screen_lock);
+             screen_dirty = YES;
+             BOOL changed = layer_generation != generation;
+@@ -2743,6 +2829,15 @@
+         // returned must not be followed by a commit to its old target.
+         os_unfair_lock_lock(&screen_lock);
+         if (layer_generation == generation && layer == target) {
++            if (perf_on) {
++                [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++                    if (done.GPUStartTime > 0 && done.GPUEndTime >= done.GPUStartTime)
++                        perf_elapsed(self, PF_PRESENT_GPU, done.GPUStartTime, done.GPUEndTime);
++                }];
++                [drawable addPresentedHandler:^(id<MTLDrawable> shownDrawable) {
++                    perf_presented(self, shownDrawable.presentedTime);
++                }];
++            }
+             [cb presentDrawable:drawable];
+             [cb commit];
+             gpu_frames++;
+@@ -2854,6 +2949,24 @@
+         r->worker = dispatch_queue_create("hengevm.pvg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+         r->presenter = dispatch_queue_create("hengevm.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+         r->screen_lock = OS_UNFAIR_LOCK_INIT;
++        r->perf_lock = OS_UNFAIR_LOCK_INIT;
++        const char *perf = getenv("HV_PVG_PERF"), *drawables = getenv("HV_PVG_DRAWABLES");
++        r->perf_on = perf && !strcmp(perf, "1");
++        r->drawable_count = drawables && !strcmp(drawables, "2") ? 2 : 3;
++        fprintf(stderr, "hengevm: pvg-perf=%d drawables=%lu\n", (int)r->perf_on, (unsigned long)r->drawable_count);
++        if (r->perf_on) {
++            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
++                                      5 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
++            HvReplay *__weak weak = r;
++            dispatch_source_set_event_handler(timer, ^{
++                HvReplay *strong = weak;
++                if (strong && !atomic_load(&strong->stopping)) perf_report(strong);
++            });
++            r->perf_timer = timer;
++            dispatch_resume(timer);
++        }
+         r->extra_tasks = nil;
+         r->mapped_textures = [NSMutableDictionary new];
+         r->surfaces = [NSMutableDictionary new];
+@@ -2888,6 +3001,7 @@
+         HvReplay *r = CFBridgingRelease(m);
+         atomic_store(&r->stopping, 1);
+         if (r->shot_timer) { dispatch_source_cancel(r->shot_timer); r->shot_timer = nil; }
++        if (r->perf_timer) { dispatch_source_cancel(r->perf_timer); r->perf_timer = nil; }
+         if (cp.timer) { dispatch_source_cancel(cp.timer); cp.timer = nil; }
+         os_unfair_lock_lock(&r->screen_lock);
+         r->layer = nil;
+@@ -2918,6 +3032,7 @@
+             r->cursor_tex = nil;
+             r->last_cb = nil;
+             r->command_cache = nil;
++            r->legacy_command_cache = nil;
+             r->readback = r->test_readback = nil;
+             free(r->frame); r->frame = NULL;
+             free(r->base); r->base = NULL;
+@@ -2932,8 +3047,17 @@
+ 
+ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *cmd, uint32_t len) {
+     HvReplay *r = (__bridge HvReplay *)m;
++    double enqueued = r->perf_on ? now_seconds() : 0;
++    if (r->perf_on) {
++        int depth = atomic_fetch_add(&r->queued_work, 1) + 1;
++        perf_value(r, PF_DEPTH, (uint64_t)depth);
++    }
+     dispatch_async(r->worker, ^{
+         @autoreleasepool {
++            if (r->perf_on) {
++                atomic_fetch_sub(&r->queued_work, 1);
++                perf_elapsed(r, PF_WORKER, enqueued, now_seconds());
++            }
+             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+             const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
+             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
+@@ -2946,13 +3070,15 @@
+                        before the 16-byte buffers. Put it in 0x43's shape: {task, resources, buffers, {ref, flags}..., buffers...}. */
+                     uint32_t nres = args[1], nbuf = args[2];
+                     if (12 + nres * 24ull + nbuf * 16ull <= n && nres < 65536 && nbuf < 65536) {
+-                        uint32_t len43 = 12 + nres * 8 + nbuf * 16, *a43 = malloc(len43);
++                        uint32_t len43 = 12 + nres * 8 + nbuf * 16;
++                        __attribute__((objc_precise_lifetime)) NSMutableData *storage =
++                            hv_pvg_command_storage(&r->legacy_command_cache, len43);
++                        uint32_t *a43 = storage.mutableBytes;
+                         if (a43) {
+                             a43[0] = args[0], a43[1] = nres, a43[2] = nbuf;
+                             for (uint32_t i = 0; i < nres; i++) a43[3 + i * 2] = args[3 + i * 6], a43[4 + i * 2] = args[4 + i * 6];
+                             memcpy(a43 + 3 + nres * 2, args + 3 + nres * 6, nbuf * 16ull);
+                             gpu_completes = [r exec:a43 length:len43 channel:ch stamp:cmd[2]];
+-                            free(a43);
+                         }
+                     } else [r complain:[NSString stringWithFormat:@"command 0x37 of %u bytes: %u resources, %u buffers do not fit", n, nres, nbuf]];
+                 } else if ((op == 0x25 || op == 0x28) && n >= 8) { /* {task, ref} or {task, tag, size, ref} */
+--- /dev/null
++++ b/devices/pvg_perf.h
+@@ -0,0 +1,43 @@
++#ifndef HV_PVG_PERF_H
++#define HV_PVG_PERF_H
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++/* The caller serializes updates. Values are microseconds for timing metrics. */
++typedef struct {
++    uint64_t count, sum, max;
++    uint64_t bins[12];
++} HvPerfSample;
++static const uint64_t hv_perf_bounds_us[] = {1000, 2000, 4000, 8000, 16000, 33000, 50000, 100000, 250000, 500000, 1000000};
++static inline void hv_perf_add(HvPerfSample *s, uint64_t v) {
++    s->count++;
++    s->sum += v;
++    if (v > s->max) s->max = v;
++    unsigned i = 0;
++    while (i < 11 && v > hv_perf_bounds_us[i]) i++;
++    s->bins[i]++;
++}
++/* Returns an upper-bound estimate for the percentile; last bin uses observed max. */
++static inline uint64_t hv_perf_percentile(const HvPerfSample *s, unsigned pct) {
++    if (!s->count || !pct || pct > 100) return 0;
++    uint64_t rank = (s->count * pct + 99) / 100, n = 0;
++    for (unsigned i = 0; i < 12; i++) {
++        n += s->bins[i];
++        if (n >= rank) return i < 11 && hv_perf_bounds_us[i] < s->max ? hv_perf_bounds_us[i] : s->max;
++    }
++    return s->max;
++}
++/* Identical to row-by-row copies. Only collapse tightly packed equal rows,
++ * leaving any unequal stride or padding untouched. Caller validates bounds. */
++static inline void hv_pvg_copy_rows(void *dest, size_t dst_stride, const void *src, size_t src_stride,
++                                    size_t rows, size_t bytes) {
++    if (!rows || !bytes) return;
++    if (dst_stride == bytes && src_stride == bytes && rows <= SIZE_MAX / bytes) {
++        memcpy(dest, src, rows * bytes);
++        return;
++    }
++    for (size_t y = 0; y < rows; y++)
++        memcpy((uint8_t *)dest + y * dst_stride, (const uint8_t *)src + y * src_stride, bytes);
++}
++#endif
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -375,10 +375,18 @@
+ 
+ static void *kicker_thread(void *unused) {
+     (void)unused;
+-    uint32_t tick = 0;
++    unsigned elapsed = 0;
++    const char *setting = getenv("HV_KICK_US");
++    unsigned cadence = setting && !strcmp(setting, "2000") ? 2000 :
++                       setting && !strcmp(setting, "4000") ? 4000 : 1000;
++    fprintf(stderr, "hengevm: kicker %u us (big-lock 1000 us, full sweep 16000 us)\n", cadence);
+     while (!atomic_load(&kicker_stopped)) {
+-        usleep(1000);
+-        if (m.big_lock_on || (++tick & 15) == 0) {
++        unsigned interval = m.big_lock_on ? 1000 : cadence;
++        usleep(interval);
++        if (atomic_load(&kicker_stopped)) break;
++        elapsed += interval;
++        if (m.big_lock_on || elapsed >= 16000) {
++            elapsed = 0;
+             hv_machine_kick_all(&m);
+             continue;
+         }
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -9,6 +9,10 @@
+     static let wfiSpinKey = "henge.perf.wfiSpin"
+     static let fastFlushKey = "henge.perf.fastFlush"
+     static let pCoreQosKey = "henge.perf.pCoreQos"
++    static let kickIntervalKey = "henge.perf.kickInterval"
++    static let drawableCountKey = "henge.perf.drawableCount"
++    static let cpuProfileKey = "henge.perf.cpuProfile"
++    static let metalProfileKey = "henge.perf.metalProfile"
+     static let compactJitMetadataKey = "henge.perf.compactJitMetadata"
+ 
+     static let defaults: [String: String] = [
+@@ -19,6 +23,9 @@
+         "HV_SYNC_WAIT": "2",   // park long inter-CPU waits under serious or critical host heat pressure
+         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
+         "HV_QOS": "init",      // leave interactive priority to input and presentation by default
++        "HV_KICK_US": "1000",
++        "HV_PVG_DRAWABLES": "3",
++        "HV_PVG_PERF": "0",
+         "HV_STATS": "0",       // detailed CPU/MMU profiling adds work per event; opt in via henge-env.txt
+     ]
+ 
+@@ -54,6 +61,12 @@
+         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
+ #endif
+         if d.bool(forKey: pCoreQosKey) { env["HV_QOS"] = "ui" }
++        if [1000, 2000, 4000].contains(d.integer(forKey: kickIntervalKey)) {
++            env["HV_KICK_US"] = String(d.integer(forKey: kickIntervalKey))
++        }
++        if d.integer(forKey: drawableCountKey) == 2 { env["HV_PVG_DRAWABLES"] = "2" }
++        if d.bool(forKey: cpuProfileKey) { env["HV_STATS"] = "5" }
++        if d.bool(forKey: metalProfileKey) { env["HV_PVG_PERF"] = "1" }
+         let docs = documents ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+         // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).
+         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -21,6 +21,10 @@
+     @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
+     @AppStorage(PhysicalMouseButtons.swapKey) private var swapMouseButtons = false
+     @AppStorage(TrackpadTouchMode.storageKey) private var sillTouchMode = TrackpadTouchMode.trackpad.rawValue
++    @AppStorage(EngineTuning.kickIntervalKey) private var kickInterval = 1000
++    @AppStorage(EngineTuning.drawableCountKey) private var drawableCount = 3
++    @AppStorage(EngineTuning.cpuProfileKey) private var cpuProfile = false
++    @AppStorage(EngineTuning.metalProfileKey) private var metalProfile = false
+     @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
+     @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = true
+     @AppStorage(EngineTuning.pCoreQosKey) private var pCoreQos = false
+@@ -154,6 +158,19 @@
+                         Text("120 Hz").tag(120)
+                     }
+                     .pickerStyle(.segmented)
++                    Picker("CPU kick interval (experimental)", selection: $kickInterval) {
++                        Text("1 ms (original)").tag(1000)
++                        Text("2 ms").tag(2000)
++                        Text("4 ms").tag(4000)
++                    }
++                    Picker("Metal drawable count (experimental)", selection: $drawableCount) {
++                        Text("3 (original)").tag(3)
++                        Text("2 (low latency)").tag(2)
++                    }
++                    Toggle("CPU profiling (5 s)", isOn: $cpuProfile)
++                    Toggle("Metal profiling (5 s)", isOn: $metalProfile)
++                    Text("Applies on the next Mac boot. Disable profiling for normal use. If timing or rendering regresses, restore 1 ms and 3 drawables.")
++                        .font(.footnote).foregroundStyle(.secondary)
+                     Toggle(L10n.text("Boost Virtual CPU Scheduling Priority"), isOn: $pCoreQos)
+                     Toggle(L10n.text("Faster Virtual Disk Writes"), isOn: $fastFlush)
+                     Toggle(L10n.text("Faster Idle Wakeup (Slightly Higher Power Use)"), isOn: $wfiSpin)
+--- a/tests/test_engine_tuning.swift
++++ b/tests/test_engine_tuning.swift
+@@ -38,6 +38,27 @@
+         expect(environment("HV_STATS") == "0", "Interactive sessions do not profile hot CPU paths by default")
+         expect(environment("HV_SYNC_WAIT") == "2", "Only hot sessions park long acknowledgements by default")
+         expect(environment("HV_QOS") == "init", "Guest CPUs start below interactive priority by default")
++        expect(environment("HV_KICK_US") == "1000", "Default kicker unchanged")
++        expect(environment("HV_PVG_DRAWABLES") == "3", "Default display unchanged")
++        expect(environment("HV_PVG_PERF") == "0", "Profiling is opt-in")
++        preferences.set(2000, forKey: EngineTuning.kickIntervalKey)
++        preferences.set(2, forKey: EngineTuning.drawableCountKey)
++        preferences.set(true, forKey: EngineTuning.cpuProfileKey)
++        preferences.set(true, forKey: EngineTuning.metalProfileKey)
++        EngineTuning.apply(defaults: preferences, documents: documents)
++        expect(environment("HV_KICK_US") == "2000", "Experimental kicker enabled")
++        expect(environment("HV_PVG_DRAWABLES") == "2", "Double buffering enabled")
++        expect(environment("HV_STATS") == "5", "CPU profile enabled")
++        expect(environment("HV_PVG_PERF") == "1", "Metal profile enabled")
++        preferences.set(9000, forKey: EngineTuning.kickIntervalKey)
++        preferences.set(99, forKey: EngineTuning.drawableCountKey)
++        preferences.set(false, forKey: EngineTuning.cpuProfileKey)
++        preferences.set(false, forKey: EngineTuning.metalProfileKey)
++        EngineTuning.apply(defaults: preferences, documents: documents)
++        expect(environment("HV_KICK_US") == "1000", "Invalid kicker restores default")
++        expect(environment("HV_PVG_DRAWABLES") == "3", "Invalid drawable count restores default")
++        expect(environment("HV_STATS") == "0", "CPU profile disabled")
++        expect(environment("HV_PVG_PERF") == "0", "Metal profile disabled")
+         preferences.set(true, forKey: EngineTuning.pCoreQosKey)
+         EngineTuning.apply(defaults: preferences, documents: documents)
+         expect(environment("HV_QOS") == "ui", "An explicitly saved high priority is preserved")
+--- /dev/null
++++ b/tests/test_pvg_perf.c
+@@ -0,0 +1,24 @@
++#include "../devices/pvg_perf.h"
++#include <assert.h>
++#include <stdio.h>
++int main(void) {
++    HvPerfSample s = {0};
++    assert(hv_perf_percentile(&s, 95) == 0);
++    for (int i = 0; i < 95; i++) hv_perf_add(&s, 2000);
++    for (int i = 0; i < 4; i++) hv_perf_add(&s, 17000);
++    hv_perf_add(&s, 1200000);
++    assert(s.count == 100 && s.max == 1200000 && s.sum == 1458000);
++    assert(hv_perf_percentile(&s, 50) == 2000 && hv_perf_percentile(&s, 95) == 2000);
++    assert(hv_perf_percentile(&s, 99) == 33000 && hv_perf_percentile(&s, 100) == 1200000);
++    unsigned char src[64], dst[64], expected[64];
++    for (size_t i=0; i<64; i++) src[i] = (unsigned char)(i+1);
++    for (size_t a=1; a<=8; a++) for (size_t b=1; b<=8; b++) {
++        size_t n=a<b?a:b;
++        memset(dst, 0xa5, sizeof dst); memset(expected, 0xa5, sizeof expected);
++        for (size_t y=0;y<8;y++) memcpy(expected + y*a, src+y*b, n);
++        hv_pvg_copy_rows(dst,a,src,b,8,n);
++        assert(!memcmp(dst,expected,sizeof dst));
++    }
++    hv_pvg_copy_rows(NULL,0,NULL,0,0,0);
++    puts("PVG perf histogram and row copies passed");
++}
