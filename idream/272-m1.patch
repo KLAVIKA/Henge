@@ -1,0 +1,475 @@
+diff --git a/core/dispatch.c b/core/dispatch.c
+index d7e2a97..acc72f2 100644
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -142,7 +142,9 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
+ 
+     uint32_t *claim = NULL;
+     int claimed = 0;
+-    if (__atomic_load_n(&m->flush_pending, __ATOMIC_ACQUIRE)) goto flush_unlocked;
++    if (__atomic_load_n(&m->flush_pending, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&m->stw_active, __ATOMIC_ACQUIRE)) return NULL;
++    unsigned reason = 1;
+     /* Small advisory single-flight window before allocating branch slots or code.
+        No CPU ever waits on a mutex or on another translator here: a collision,
+        a preempted owner or an urgent request falls back to the old parallel path. */
+@@ -151,7 +153,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
+         uint32_t expected = 0;
+         claimed = __atomic_compare_exchange_n(claim, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+         if (!claimed) {
+-            uint64_t deadline = mach_absolute_time() + 24 * 8; /* <= 8 us of polling on M1 */
++            uint64_t deadline = mach_absolute_time() + 24 * 3; /* cap duplicate polling at 3 us on M1 */
+             do {
+                 b = find(m, h, va, pa, flags, gen);
+                 if (b) {
+@@ -201,19 +203,27 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
+         goto reuse;
+     }
+     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
++    if (__atomic_load_n(&m->stw_active, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&m->flush_pending, __ATOMIC_ACQUIRE)) goto abandon;
+     uint32_t placed_words = hv_translate_placed_words();
+     if (hv_translate_place(m, &nb) != 0) { /* JIT region full: start over */
+         pthread_mutex_lock(&m->tr_mu);
+-        if (!m->flush_pending) m->stats.flush_full++;
++        reason = 2;
+         goto flush;
+     }
+     if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
+         fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->jit_gen, (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
+     block_dump(&nb, code);
+     /* ...then take the lock only to publish it. */
+-    if (pthread_mutex_trylock(&m->tr_mu) != 0) {
++    /* Short publication critical sections often end before a kernel wakeup. */
++    int busy = pthread_mutex_trylock(&m->tr_mu);
++    if (busy) {
+         uint64_t w0 = m->stats_interval ? mach_absolute_time() : 0;
+-        pthread_mutex_lock(&m->tr_mu);
++        for (unsigned attempt = 0; busy && attempt < 3; attempt++) {
++            __asm__ volatile("yield" ::: "memory");
++            busy = pthread_mutex_trylock(&m->tr_mu);
++        }
++        if (busy) pthread_mutex_lock(&m->tr_mu);
+         if (m->stats_interval) {
+             m->stats.tr_waits++;
+             m->stats.tr_wait_ticks += mach_absolute_time() - w0;
+@@ -227,7 +237,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
+         goto reuse;
+     }
+     if ((uint32_t)m->nblocks >= m->max_blocks || m->flush_pending) {
+-        if (!m->flush_pending) m->stats.flush_full++;
++        reason = 3;
+         goto flush;
+     }
+     b = &m->blocks[m->nblocks];
+@@ -255,10 +265,19 @@ reuse:
+ flush_unlocked:
+     pthread_mutex_lock(&m->tr_mu);
+ flush:
++    /* All active translators must park before the current sweep can run. */
++    if (!__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) &&
++        !__atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) {
++        m->flush_reason = reason;
++        if (reason != 1) m->stats.flush_full++;
++        __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
++        pthread_mutex_unlock(&m->tr_mu);
++        hv_machine_kick_all(m);
++    } else {
++        pthread_mutex_unlock(&m->tr_mu);
++    }
++abandon:
+     if (claimed) __atomic_store_n(claim, 0, __ATOMIC_RELEASE);
+-    __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
+-    pthread_mutex_unlock(&m->tr_mu);
+-    hv_machine_kick_all(m);
+     return NULL;
+ }
+ 
+@@ -919,6 +938,7 @@ static void stop_the_world(HvCpu *cpu) {
+     HvMachine *m = cpu->m;
+     pthread_mutex_lock(&m->stw_mu);
+     if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) && !m->stw_active) {
++        uint64_t started = mach_absolute_time();
+         __atomic_store_n(&m->stw_active, 1, __ATOMIC_SEQ_CST);
+         __atomic_store_n(&m->flush_pending, 0, __ATOMIC_SEQ_CST);
+         pthread_mutex_unlock(&m->stw_mu);
+@@ -934,6 +954,11 @@ static void stop_the_world(HvCpu *cpu) {
+         }
+         if (m->gen_checks) for (int i = 0; i < m->ncpus; i++) if (m->cpus[i] && m->cpus[i] != cpu && m->cpus[i]->pc_state->active) fprintf(stderr, "hengevm: flush while cpu %d is active\n", i);
+         pthread_mutex_lock(&m->tr_mu);
++        uint64_t parked = mach_absolute_time();
++        unsigned cause = m->flush_reason;
++        m->flush_reason = 0;
++        unsigned blocks = m->nblocks;
++        size_t used = m->jit.used, capacity = m->jit.capacity;
+         hv_flush_blocks(m);
+         pthread_mutex_unlock(&m->tr_mu);
+         if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_RUN, __ATOMIC_RELAXED);
+@@ -941,6 +966,11 @@ static void stop_the_world(HvCpu *cpu) {
+         __atomic_store_n(&m->stw_active, 0, __ATOMIC_SEQ_CST);
+         pthread_cond_broadcast(&m->stw_cv);
+         pthread_mutex_unlock(&m->stw_mu);
++        uint64_t done = mach_absolute_time();
++        fprintf(stderr, "hengevm: jit-reset reason=%s blocks=%u reserved=%.1f capacity=%.1f MiB park=%.3f total=%.3f ms\n",
++                cause == 2 ? "code" : cause == 3 ? "blocks" : cause == 1 ? "emit" : "external",
++                blocks, used / 262144.0, capacity / 262144.0,
++                (parked - started) / 24000.0, (done - started) / 24000.0);
+     } else if (m->stw_active) {
+         park(cpu);
+         while (m->stw_active) pthread_cond_wait(&m->stw_cv, &m->stw_mu);
+diff --git a/core/machine.h b/core/machine.h
+index ed4d862..1b9b7cb 100644
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -231,6 +231,7 @@ typedef struct HvMachine {
+ 
+     HvJitRegion jit;
+     HvBlock *hash[HV_BLOCK_HASH];
++    unsigned flush_reason; /* translation failure, code space, or block table */
+     uint32_t jit_claims[1u << 16]; /* advisory per-hash translation claims, never a blocking lock */
+     int jit_dedup;
+     uint64_t jit_claim_hits, jit_duplicate_emit, jit_duplicate_place, jit_duplicate_words;
+diff --git a/core/translate.c b/core/translate.c
+index bbecc54..2b3c410 100644
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -2061,7 +2061,17 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
+         size_t want = JIT_CHUNK_WORDS;
+         if (want > m->jit.capacity) want = m->jit.capacity;
+         if (want < (size_t)hot + cold) want = (size_t)hot + cold;
++        /* Leave smaller private tails on the last 16 MiB of a large region. */
++        size_t cap = m->jit.limit && m->jit.limit < m->jit.capacity ? m->jit.limit : m->jit.capacity;
++        size_t used = __atomic_load_n(&m->jit.used, __ATOMIC_RELAXED);
++        size_t need = (size_t)hot + cold;
++        if (cap >= 16 * JIT_CHUNK_WORDS && used >= cap - 16 * JIT_CHUNK_WORDS && need <= 16384)
++            want = 16384;
+         uint32_t *p = hv_jit_reserve(&m->jit, want);
++        if (!p && want > need) {
++            want = need;
++            p = hv_jit_reserve(&m->jit, want);
++        }
+         if (!p) {
+             chunk.hot = NULL;
+             return -1;
+diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
+index 13f32a4..f299f58 100644
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -99,6 +99,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
+ @interface HvObject : NSObject {
+ @public
+     id object;
++    id<MTLBuffer> linearSource, linearStaging;
++    NSUInteger sourceStart, sourceStride, stagingStride, rowBytes, rows;
+     uint32_t entry[3];
+     /* A buffer's guest pages, mapped contiguously. */
+     uint8_t *mapped;
+@@ -220,6 +222,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
+     uint64_t layer_generation;
+     __weak CAMetalLayer *prepared_layer; /* presenter only: each target needs its own setup */
+     id<MTLRenderPipelineState> screen_pipe, linear_pipe, cursor_pipe;
++    NSCache<NSData *, id<MTLLibrary>> *libraries;
+     id<MTLFunction> stand_in; /* computeStandIn */
+     id<MTLTexture> cursor_tex;
+     id<MTLSamplerState> screen_sampler, cursor_sampler;
+@@ -546,6 +549,58 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
+     return stand_in;
+ }
+ 
++/* Stage only bounded, uncompressed 2D layouts. Keep the guest pitch intact.
++   Copy on the same command buffer as the draws to preserve GPU ordering. */
++- (id<MTLTexture>)linearTexture:(MTLTextureDescriptor *)t owner:(HvObject *)o
++                        source:(id<MTLBuffer>)source start:(NSUInteger)start stride:(NSUInteger)stride {
++    if (linear_texture_fits(device, t, start, stride, source.length))
++        return [source newTextureWithDescriptor:t offset:start bytesPerRow:stride];
++    NSUInteger bpp = pixel_bytes(t.pixelFormat);
++    NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat];
++    if (!bpp || !align || t.textureType != MTLTextureType2D || t.mipmapLevelCount != 1 ||
++        t.arrayLength != 1 || t.sampleCount != 1 || t.width > 4096 || t.height > 4096 ||
++        hv_linear_layout(t.width, t.height, bpp, start, stride, source.length, 0) != HV_LINEAR_OK)
++        return nil;
++    NSUInteger bytes = bpp * t.width;
++    if ((start | stride | bytes) & 3) return nil;
++    NSUInteger pitch = (bytes + align - 1) / align * align;
++    if (pitch > (8u << 20) / t.height) return nil;
++    id<MTLBuffer> staging = [device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
++    if (!staging) return nil;
++    MTLTextureDescriptor *desc = [t copy];
++    desc.resourceOptions = staging.resourceOptions;
++    id<MTLTexture> texture = [staging newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];
++    if (!texture) return nil;
++    o->linearSource = source;
++    o->linearStaging = staging;
++    o->sourceStart = start;
++    o->sourceStride = stride;
++    o->stagingStride = pitch;
++    o->rowBytes = bytes;
++    o->rows = t.height;
++    static unsigned staged;
++    if (__atomic_add_fetch(&staged, 1, __ATOMIC_RELAXED) <= 12)
++        fprintf(stderr, "hengevm: staged linear rows %lu -> %lu (%lu rows)\n",
++                (unsigned long)stride, (unsigned long)pitch, (unsigned long)t.height);
++    return texture;
++}
++
++static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BOOL back) {
++    if (!objects.count) return;
++    id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
++    for (HvObject *obj in objects) {
++        for (NSUInteger y = 0; y < obj->rows; ++y) {
++            NSUInteger src = obj->sourceStart + y * obj->sourceStride;
++            NSUInteger dst = y * obj->stagingStride;
++            [copy copyFromBuffer:(back ? obj->linearStaging : obj->linearSource)
++                    sourceOffset:(back ? dst : src)
++                        toBuffer:(back ? obj->linearSource : obj->linearStaging)
++               destinationOffset:(back ? src : dst) size:obj->rowBytes];
++        }
++    }
++    [copy endEncoding];
++}
++
+ - (id)makeFunction:(uint64_t)at task:(uint32_t)task {
+     if (getenv("HV_PVG_FAIL_LIBS")) { /* testing: every library refused, as an OS that cannot load them does */
+         [self complain:@"library: refused (HV_PVG_FAIL_LIBS)"];
+@@ -568,6 +623,14 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
+         const char *f = getenv("HV_PVG_RELABEL");
+         start_stage = f && atoi(f) >= 1 && atoi(f) <= 3 ? atoi(f) : 0;
+     }
++    if (!libraries) {
++        libraries = [NSCache new];
++        libraries.countLimit = 48;
++        libraries.totalCostLimit = 8 << 20;
++    }
++    BOOL reuseLibrary = !tracing && !getenv("HV_SHADER_DUMP") && h.len <= (1u << 20);
++    id<MTLLibrary> hit = reuseLibrary ? [libraries objectForKey:lib] : nil;
++    if (hit) return [hit newFunctionWithName:hit.functionNames.firstObject];
+     NSError *err = nil, *first_err = nil;
+     id<MTLLibrary> library = nil;
+     int last_stage = no_relabel ? 0 : start_stage >= 3 ? 3 : 2, loaded_at = -1;
+@@ -610,6 +673,8 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
+             [lib writeToFile:[dir stringByAppendingPathComponent:name] atomically:NO];
+         }
+     }
++    if (reuseLibrary && library.functionNames.count)
++        [libraries setObject:library forKey:[lib copy] cost:h.len];
+     return [library newFunctionWithName:library.functionNames.firstObject];
+ }
+ 
+@@ -857,7 +922,7 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
+     t.usage |= MTLTextureUsageShaderRead;
+     o->parent = b;
+     o->follows = b, o->follows_generation = b->generation;
+-    if (linear_texture_fits(device, t, h.offset, h.row, buffer.length)) o->object = [buffer newTextureWithDescriptor:t offset:h.offset bytesPerRow:h.row];
++    o->object = [self linearTexture:t owner:o source:buffer start:h.offset stride:h.row];
+     if (!o->object) [self complain:[NSString stringWithFormat:@"linear texture format %lu row %llu failed", (unsigned long)t.pixelFormat, h.row]];
+ }
+ 
+@@ -1250,8 +1315,8 @@ static void sync_iosurface(HvObject *s) {
+             o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
+         }
+     }
+-    else if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
+-        o->object = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
++    else if (surface->object)
++        o->object = [self linearTexture:t owner:o source:surface->object start:surface->first stride:surface->row];
+     if (!o->object) {
+         [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
+         t.storageMode = MTLStorageModePrivate;
+@@ -2319,10 +2384,21 @@ typedef struct {
+     BOOL sync_after = NO;
+     static int tally = -1;
+     if (tally < 0) tally = getenv("HV_PVG_TALLY") != NULL;
++    NSMutableSet<HvObject *> *uploads = nil, *downloads = nil;
+     HvObject *res_objs[128] = {nil};
+     for (uint32_t i = 0; i < nres; i++) {
+         HvObject *o = [self object:res[i * 2] task:task];
+         if (i < 128) res_objs[i] = o;
++        HvObject *base = o;
++        while (base && !base->linearStaging) base = base->parent;
++        if (base) {
++            if (!uploads) uploads = [NSMutableSet new];
++            [uploads addObject:base];
++            if (res[i * 2 + 1] & 2) {
++                if (!downloads) downloads = [NSMutableSet new];
++                [downloads addObject:base];
++            }
++        }
+         if (!o) continue;
+         if (o->mapped) {
+             double t = perf_on ? now_seconds() : 0;
+@@ -2350,6 +2426,7 @@ typedef struct {
+         if (res[i * 2 + 1] & 4) sync_after = YES;
+     }
+     [blit endEncoding];
++    transferRows(cb, uploads, NO);
+     /* Bit 1: this exec writes it, so the guest's copy is out of date from here on. Never
+        upload that over what the GPU drew: mostly zeros, which show as black boxes. */
+     NSMutableArray *readback = nil;
+@@ -2435,6 +2512,7 @@ typedef struct {
+         if (!more && e) { [e endEncoding]; e = nil; }
+     }
+     if (e) [e endEncoding];
++    transferRows(cb, downloads, YES);
+     if (sync_after) { /* the guest wants these back as soon as this is done */
+         id<MTLBlitCommandEncoder> back = nil;
+         for (uint32_t i = 0; i < nres; i++) {
+@@ -2729,7 +2807,12 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
+         }
+         double drawable_start = perf_on ? now_seconds() : 0;
+         id<CAMetalDrawable> drawable = [target nextDrawable]; /* the wait is here */
+-        if (perf_on) perf_elapsed(self, PF_DRAWABLE, drawable_start, now_seconds());
++        if (perf_on) {
++            double acquired = now_seconds();
++            perf_elapsed(self, PF_DRAWABLE, drawable_start, acquired);
++            if (acquired - drawable_start > 0.050)
++                fprintf(stderr, "hengevm: drawable stall %.1f ms at %.3f s\n", (acquired - drawable_start) * 1000, acquired);
++        }
+         if (!drawable) {
+             if (perf_on) perf_value(self, PF_NIL, 1);
+             os_unfair_lock_lock(&screen_lock);
+@@ -2749,7 +2832,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
+                     // A monitor can connect before its first drawable is available.
+                     // Retry even if the guest is idle, but never poll a hidden target forever.
+                     drawable_retry_pending = YES;
+-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), presenter, ^{
++                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (drawable_retry_deadline - now > 1.9 ? 17 : 100) * NSEC_PER_MSEC), presenter, ^{
+                         os_unfair_lock_lock(&self->screen_lock);
+                         if (self->layer_generation == generation) {
+                             self->drawable_retry_pending = NO;
+diff --git a/devices/virtio_snd.c b/devices/virtio_snd.c
+index a89c115..66f76fa 100644
+--- a/devices/virtio_snd.c
++++ b/devices/virtio_snd.c
+@@ -402,7 +402,7 @@ uint32_t hv_virtio_snd_pull(HvVirtioSnd *d, void *buf, uint32_t len) {
+     }
+     if (n < len) {
+         memset((uint8_t *)buf + n, 0, len - n);
+-        if (d->running) d->underruns++;
++        if (d->running) __atomic_add_fetch(&d->underruns, 1, __ATOMIC_RELAXED);
+     }
+     atomic_compare_exchange_strong(&d->consumed, &c, c + n);
+     if (n) hv_machine_wake(d->vio.m);
+diff --git a/host/jit_region.c b/host/jit_region.c
+index b1a4979..23dda26 100644
+--- a/host/jit_region.c
++++ b/host/jit_region.c
+@@ -125,10 +125,14 @@ void hv_jit_finish_branch(HvJitRegion *region, uint32_t *word) {
+ 
+ /* Any thread: an even number of words (blocks stay 8-byte aligned), taken atomically. */
+ uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
++    if (words == (size_t)-1) return NULL;
+     words = (words + 1) & ~(size_t)1;
+-    size_t at = __atomic_fetch_add(&region->used, words, __ATOMIC_RELAXED);
++    size_t at = __atomic_load_n(&region->used, __ATOMIC_RELAXED);
+     size_t cap = region->limit && region->limit < region->capacity ? region->limit : region->capacity;
+-    if (at + words > cap) return NULL; /* full: the flush resets used */
++    do {
++        if (at > cap || words > cap - at) return NULL;
++    } while (!__atomic_compare_exchange_n(&region->used, &at, at + words, 1,
++                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+     return region->base + at;
+ }
+ 
+diff --git a/host/vm.c b/host/vm.c
+index 1a20f1c..73c5397 100644
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -374,10 +374,12 @@ void hv_vm_destroy(void) {
+ }
+ 
+ #include "kick_policy.h"
++#include "virtio_snd.h"
+ 
+ static void *kicker_thread(void *unused) {
+     (void)unused;
+-    uint64_t last_sweep = mach_absolute_time();
++    uint64_t last_sweep = mach_absolute_time(), last_audio = last_sweep;
++    int idle = 0;
+     const char *setting = getenv("HV_KICK_US");
+     unsigned cadence = setting && !strcmp(setting, "2000") ? 2000 :
+                        setting && !strcmp(setting, "4000") ? 4000 : 1000;
+@@ -387,19 +389,35 @@ static void *kicker_thread(void *unused) {
+     fprintf(stderr, "hengevm: kicker %u us (big-lock 1000 us, full sweep 16000 us, thermal %d)\n", cadence, adaptive);
+     while (!atomic_load(&kicker_stopped)) {
+         unsigned interval = hv_kick_interval(cadence, m.big_lock_on, adaptive && hv_host_thermal_pressure());
+-        if (interval != previous) {
++        if (idle && adaptive && !m.big_lock_on && interval == 2000 && hv_host_thermal_pressure())
++            interval = 4000;
++        if (interval != previous && !idle) {
+             fprintf(stderr, "hengevm: kicker active %u us\n", interval);
+             previous = interval;
+         }
+         usleep(interval);
+         if (atomic_load(&kicker_stopped)) break;
+         uint64_t now = mach_absolute_time();
++        if (sound_on && board.snd && now - last_audio >= 240000000ull) {
++            last_audio = now;
++            HvVirtioSnd *snd = board.snd;
++            uint64_t readBytes = atomic_load(&snd->consumed), written = atomic_load(&snd->written);
++            fprintf(stderr, "hengevm: audio host=%.3f s queued=%llu B consumed=%llu B underruns=%llu\n",
++                    now / 24000000.0, (unsigned long long)(written >= readBytes ? written - readBytes : 0),
++                    (unsigned long long)readBytes, (unsigned long long)__atomic_load_n(&snd->underruns, __ATOMIC_RELAXED));
++        }
++        idle = 0;
+         if (m.big_lock_on || now - last_sweep >= 24ull * 16000) {
+             last_sweep = now;
+             hv_machine_kick_all(&m);
+             continue;
+         }
+         int kicked_any = 0;
++        if (adaptive && interval >= 2000) {
++            idle = 1;
++            for (int i = 0; i < m.ncpus; ++i)
++                if (__atomic_load_n(&m.percpu[i].active, __ATOMIC_RELAXED)) { idle = 0; break; }
++        }
+         if (m.cpus[0] && __atomic_load_n(&m.percpu[0].active, __ATOMIC_RELAXED)) {
+             __atomic_store_n(&m.cpus[0]->exit_req, 1, __ATOMIC_SEQ_CST);
+             kicked_any = 1;
+diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
+index 4782590..ccc8a3c 100644
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -1,4 +1,5 @@
+ import SwiftUI
++import UIKit
+ import GameController
+ 
+ /// A running Mac. Upright, its screen sits above a trackpad; on its side the screen fills the device
+@@ -1026,6 +1027,10 @@ struct SessionView: View {
+         Machines.shared.update(used)
+         var lastBlocks = henge_vm_blocks()
+         var lastTime = ProcessInfo.processInfo.systemUptime
++        let battery = UIDevice.current
++        let wasMonitoring = battery.isBatteryMonitoringEnabled
++        battery.isBatteryMonitoringEnabled = true
++        defer { battery.isBatteryMonitoringEnabled = wasMonitoring }
+         var lastGPUSample = lastTime
+         var lastGPUFrames = henge_vm_gpu_frames()
+         var tick = 0
+@@ -1079,6 +1084,7 @@ struct SessionView: View {
+                     HengeLog.log("perf", "blocks/s \(String(format: "%.0f", rate)), GPU frame updates \(gpuFrames &- lastGPUFrames) in \(String(format: "%.2f", now - lastGPUSample))s, "
+                                  + "network tx \(tx), rx \(rx), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
+                                  + "thermal \(Self.thermalLabel(heat))")
++                    HengeLog.log("power", "uptime \(now) battery \(battery.batteryLevel) state \(battery.batteryState.rawValue) lowPower \(ProcessInfo.processInfo.isLowPowerModeEnabled)")
+                     lastGPUFrames = gpuFrames
+                     lastGPUSample = now
+                     JITBootstrap.releaseLingeringDebugger()
+diff --git a/tests/test_jit_region.c b/tests/test_jit_region.c
+index 38bfc77..02d98e2 100644
+--- a/tests/test_jit_region.c
++++ b/tests/test_jit_region.c
+@@ -11,6 +11,14 @@ static int one(const char *what) {
+         return 1;
+     }
+     uint32_t *code = hv_jit_reserve(&region, 2);
++    /* A failed reservation must leave the tail available to other CPUs. */
++    region.limit = 6;
++    if (!code || hv_jit_reserve(&region, 5) || region.used != 2 ||
++        hv_jit_reserve(&region, 3) != code + 2 || region.used != 6 ||
++        hv_jit_reserve(&region, 1) || hv_jit_reserve(&region, (size_t)-1)) {
++        hv_jit_region_close(&region);
++        return 1;
++    }
+     static const uint32_t body[2] = {0xd2800540, 0xd65f03c0}; /* mov x0, #42; ret */
+     hv_jit_write(&region, code, body, sizeof body);
+     hv_jit_finish(&region, code, 2);
