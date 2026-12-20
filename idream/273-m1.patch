@@ -1,5 +1,5 @@
 diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
-index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5ad458a24 100644
+index f299f58055abdec1b655fd00a22d1279434b36b9..36d57f89f55b9bb2238091339a1858a745ed974f 100644
 --- a/devices/pvg_metal.m
 +++ b/devices/pvg_metal.m
 @@ -101,6 +101,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
@@ -18,6 +18,15 @@ index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5
      _Atomic uint64_t failed;
      /* Work the GPU has not finished. Stamps are given back in the order they came: the
         GPU's completion handlers run in the order of commit. */
+@@ -429,7 +431,7 @@ static id<MTLBuffer> buffer_over_mapping(HvReplay *r, HvObject *o) {
+ 
+ /* The guest's table for this range against what is mapped: a change means a new mapping. */
+ static void refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
+-    if (!o->mapped) return;
++    if (!o->mapped || !o->pages) return;
+     uint64_t n = (o->length + 0x3fff) >> 14;
+     if (hv_pvg_lite_pages_match(r->lite, task, o->vpage, n, o->pages)) return;
+     uint8_t *old = o->mapped;
 @@ -550,11 +552,19 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
  }
  
@@ -49,7 +58,7 @@ index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5
      if (pitch > (8u << 20) / t.height) return nil;
      id<MTLBuffer> staging = [device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
      if (!staging) return nil;
-+    memset(staging.contents, 0, pitch * t.height);
++    if (staging.contents) memset(staging.contents, 0, pitch * t.height);
      MTLTextureDescriptor *desc = [t copy];
      desc.resourceOptions = staging.resourceOptions;
      id<MTLTexture> texture = [staging newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];
@@ -187,21 +196,7 @@ index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5
      }
      if (surface->iosurface) {
          o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
-@@ -1315,8 +1387,12 @@ static void sync_iosurface(HvObject *s) {
-             o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
-         }
-     }
--    else if (surface->object)
-+    else if (surface->object) {
-+        o->parent = surface;
-+        o->follows = surface;
-+        o->follows_generation = surface->generation;
-         o->object = [self linearTexture:t owner:o source:surface->object start:surface->first stride:surface->row];
-+    }
-     if (!o->object) {
-         [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
-         t.storageMode = MTLStorageModePrivate;
-@@ -2329,6 +2405,10 @@ typedef struct {
+@@ -2329,6 +2401,10 @@ typedef struct {
  }
  
  - (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete readback:(NSArray *)readback {
@@ -212,7 +207,7 @@ index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5
      static int sync = -1; /* HV_PVG_SYNC: wait for the GPU after every batch */
      if (sync < 0) sync = getenv("HV_PVG_SYNC") != NULL;
      HvPvgLite *l = lite;
-@@ -2347,6 +2427,7 @@ typedef struct {
+@@ -2347,6 +2423,7 @@ typedef struct {
              self->failed++;
              fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
          }
@@ -220,7 +215,7 @@ index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5
          for (NSArray *pair in readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
          if (self->perf_on && readback.count) perf_elapsed(self, PF_READBACK, completed, now_seconds());
          if (complete) hv_pvg_lite_complete(l, ch, stamp);
-@@ -2385,20 +2466,12 @@ typedef struct {
+@@ -2385,20 +2462,12 @@ typedef struct {
      static int tally = -1;
      if (tally < 0) tally = getenv("HV_PVG_TALLY") != NULL;
      NSMutableSet<HvObject *> *uploads = nil, *downloads = nil;
@@ -243,7 +238,7 @@ index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5
          if (!o) continue;
          if (o->mapped) {
              double t = perf_on ? now_seconds() : 0;
-@@ -2410,20 +2483,63 @@ typedef struct {
+@@ -2410,20 +2479,63 @@ typedef struct {
              sync_iosurface(o->surface);
              if (perf_on) perf_elapsed(self, PF_SURFACE, t, now_seconds());
          }
@@ -311,7 +306,7 @@ index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5
      }
      [blit endEncoding];
      transferRows(cb, uploads, NO);
-@@ -2534,7 +2650,7 @@ typedef struct {
+@@ -2534,7 +2646,7 @@ typedef struct {
          [back endEncoding];
      }
      double t1 = now_seconds();
@@ -320,7 +315,7 @@ index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5
      double t2 = now_seconds();
      encode_time += t1 - t_begin, gpu_wait_time += t2 - t1;
      if (perf_on) {
-@@ -2544,7 +2660,7 @@ typedef struct {
+@@ -2544,7 +2656,7 @@ typedef struct {
      if (++execs % 2000 == 0) {
          static double t0;
          if (!t0) t0 = now_seconds();
