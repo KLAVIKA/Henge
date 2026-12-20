@@ -1,0 +1,471 @@
+diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
+index f299f58055abdec1b655fd00a22d1279434b36b9..c3715508e9791e41afebebbb9eeeeed5ad458a24 100644
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -101,6 +101,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
+     id object;
+     id<MTLBuffer> linearSource, linearStaging;
+     NSUInteger sourceStart, sourceStride, stagingStride, rowBytes, rows;
++    BOOL linearCpuCopy, linear_host_valid;
+     uint32_t entry[3];
+     /* A buffer's guest pages, mapped contiguously. */
+     uint8_t *mapped;
+@@ -181,6 +182,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
+     NSMutableDictionary<NSString *, NSMutableData *> *planar_hashes; /* and what its planes held when last copied */
+     NSMutableSet<NSString *> *complaints;
+     uint64_t execs, draws, heap_bytes, synced, remaps;
++    uint64_t lib_hits, lib_misses;
+     _Atomic uint64_t failed;
+     /* Work the GPU has not finished. Stamps are given back in the order they came: the
+        GPU's completion handlers run in the order of commit. */
+@@ -550,11 +552,19 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
+ }
+ 
+ /* Stage only bounded, uncompressed 2D layouts. Keep the guest pitch intact.
+-   Copy on the same command buffer as the draws to preserve GPU ordering. */
++   Copy on the same command buffer as the draws to preserve GPU ordering.
++   For 4-byte-unaligned layouts (e.g. R8/A8 small textures), fall back to CPU row copies. */
++static void readback_linear_object(HvObject *obj, uint64_t gen);
++static BOOL stage_linear_enabled(void) {
++    const char *env = getenv("HV_PVG_STAGE_LINEAR");
++    return !(env && !strcmp(env, "0"));
++}
++
+ - (id<MTLTexture>)linearTexture:(MTLTextureDescriptor *)t owner:(HvObject *)o
+                         source:(id<MTLBuffer>)source start:(NSUInteger)start stride:(NSUInteger)stride {
+     if (linear_texture_fits(device, t, start, stride, source.length))
+         return [source newTextureWithDescriptor:t offset:start bytesPerRow:stride];
++    if (!stage_linear_enabled()) return nil;
+     NSUInteger bpp = pixel_bytes(t.pixelFormat);
+     NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat];
+     if (!bpp || !align || t.textureType != MTLTextureType2D || t.mipmapLevelCount != 1 ||
+@@ -562,11 +572,12 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
+         hv_linear_layout(t.width, t.height, bpp, start, stride, source.length, 0) != HV_LINEAR_OK)
+         return nil;
+     NSUInteger bytes = bpp * t.width;
+-    if ((start | stride | bytes) & 3) return nil;
++    BOOL cpuCopy = ((start | stride | bytes) & 3) != 0;
+     NSUInteger pitch = (bytes + align - 1) / align * align;
+     if (pitch > (8u << 20) / t.height) return nil;
+     id<MTLBuffer> staging = [device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
+     if (!staging) return nil;
++    memset(staging.contents, 0, pitch * t.height);
+     MTLTextureDescriptor *desc = [t copy];
+     desc.resourceOptions = staging.resourceOptions;
+     id<MTLTexture> texture = [staging newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];
+@@ -578,10 +589,13 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
+     o->stagingStride = pitch;
+     o->rowBytes = bytes;
+     o->rows = t.height;
++    o->linearCpuCopy = cpuCopy;
++    o->linear_host_valid = NO;
+     static unsigned staged;
+-    if (__atomic_add_fetch(&staged, 1, __ATOMIC_RELAXED) <= 12)
+-        fprintf(stderr, "hengevm: staged linear rows %lu -> %lu (%lu rows)\n",
+-                (unsigned long)stride, (unsigned long)pitch, (unsigned long)t.height);
++    if (__atomic_add_fetch(&staged, 1, __ATOMIC_RELAXED) <= 16)
++        fprintf(stderr, "hengevm: staged linear rows %lu -> %lu (%lu rows, fmt %lu, %s)\n",
++                (unsigned long)stride, (unsigned long)pitch, (unsigned long)t.height,
++                (unsigned long)t.pixelFormat, cpuCopy ? "cpu" : "blit");
+     return texture;
+ }
+ 
+@@ -625,12 +639,16 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+     }
+     if (!libraries) {
+         libraries = [NSCache new];
+-        libraries.countLimit = 48;
+-        libraries.totalCostLimit = 8 << 20;
++        libraries.countLimit = 128;
++        libraries.totalCostLimit = 24 << 20;
+     }
+     BOOL reuseLibrary = !tracing && !getenv("HV_SHADER_DUMP") && h.len <= (1u << 20);
+     id<MTLLibrary> hit = reuseLibrary ? [libraries objectForKey:lib] : nil;
+-    if (hit) return [hit newFunctionWithName:hit.functionNames.firstObject];
++    if (hit) {
++        lib_hits++;
++        return [hit newFunctionWithName:hit.functionNames.firstObject];
++    }
++    if (reuseLibrary) lib_misses++;
+     NSError *err = nil, *first_err = nil;
+     id<MTLLibrary> library = nil;
+     int last_stage = no_relabel ? 0 : start_stage >= 3 ? 3 : 2, loaded_at = -1;
+@@ -971,19 +989,47 @@ static IOSurfaceRef make_iosurface(HvObject *to, const uint8_t *desc, uint64_t a
+     }
+     NSDictionary *props = @{(__bridge id)kIOSurfaceWidth: @(width), (__bridge id)kIOSurfaceHeight: @(height), (__bridge id)kIOSurfacePixelFormat: @(fourcc),
+                             (__bridge id)kIOSurfaceAllocSize: @(alloc), (__bridge id)kIOSurfacePlaneInfo: info};
++    BOOL used_plain_fallback = NO;
+     IOSurfaceRef made = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+     if (!made) {
+         /* Video formats can refuse the guest's padding: request packed planes instead. */
+         NSDictionary *plain_props = @{(__bridge id)kIOSurfaceWidth: @(width), (__bridge id)kIOSurfaceHeight: @(height), (__bridge id)kIOSurfacePixelFormat: @(fourcc), (__bridge id)kIOSurfacePlaneInfo: plain};
+         made = IOSurfaceCreate((__bridge CFDictionaryRef)plain_props);
++        used_plain_fallback = made != nil;
+     }
+     if (made) {
+         to->plane_count = planes;
+-        static int logged;
+-        if (planes >= 2 && logged++ < 4)
+-            for (uint32_t i = 0; i < planes && i < IOSurfaceGetPlaneCount(made) && i < 4; i++)
+-                fprintf(stderr, "hengevm: video plane %u guest off %llu row %llu h %llu; host row %zu h %zu\n",
+-                        i, (unsigned long long)to->plane_from[i], (unsigned long long)to->plane_row[i],
++        /* Zero-initialize newly created multi-plane surfaces so unwritten padding or
++           letterbox regions do not expose stale memory; use neutral chroma (0x80) for
++           8-bit biplanar YUV 4:2:0 so blank frames stay black instead of tinted. */
++        IOSurfaceLock(made, 0, NULL);
++        size_t host_planes = IOSurfaceGetPlaneCount(made);
++        if (host_planes >= 2 && (fourcc == '420f' || fourcc == '420v')) {
++            for (size_t i = 0; i < host_planes; i++) {
++                void *pb = IOSurfaceGetBaseAddressOfPlane(made, i);
++                size_t pr = IOSurfaceGetBytesPerRowOfPlane(made, i);
++                size_t ph = IOSurfaceGetHeightOfPlane(made, i);
++                if (pb && pr && ph) memset(pb, i == 1 ? 0x80 : 0, pr * ph);
++            }
++        } else {
++            void *base = IOSurfaceGetBaseAddress(made);
++            size_t total = IOSurfaceGetAllocSize(made);
++            if (base && total) memset(base, 0, total);
++        }
++        IOSurfaceUnlock(made, 0, NULL);
++        static int logged, mismatch_logged;
++        BOOL any_mismatch = used_plain_fallback;
++        for (uint32_t i = 0; i < planes && i < host_planes && i < 4; i++) {
++            if (IOSurfaceGetBytesPerRowOfPlane(made, i) != to->plane_row[i] ||
++                IOSurfaceGetHeightOfPlane(made, i) != to->plane_h[i])
++                any_mismatch = YES;
++        }
++        BOOL show = (planes >= 2 && logged++ < 4) || (any_mismatch && mismatch_logged++ < 16);
++        if (show)
++            for (uint32_t i = 0; i < planes && i < host_planes && i < 4; i++)
++                fprintf(stderr, "hengevm: video plane %u fourcc=%08x%s guest off %llu row %llu h %llu; host row %zu h %zu\n",
++                        i, fourcc, used_plain_fallback ? " (packed fallback)" : "",
++                        (unsigned long long)to->plane_from[i], (unsigned long long)to->plane_row[i],
+                         (unsigned long long)to->plane_h[i], IOSurfaceGetBytesPerRowOfPlane(made, i),
+                         IOSurfaceGetHeightOfPlane(made, i));
+     }
+@@ -1013,6 +1059,25 @@ static uint64_t plane_bytes(HvObject *s, uint32_t i) {
+ static os_unfair_lock iosurface_sync_lock = OS_UNFAIR_LOCK_INIT;
+ 
+ /* Host IOSurface pixels back into guest memory after GPU rendering completes. */
++static void readback_linear_object(HvObject *o, uint64_t gen) {
++    if (!o || !o->linearStaging || !o->linearSource) return;
++    os_unfair_lock_lock(&iosurface_sync_lock);
++    const uint8_t *src = o->linearStaging.contents;
++    uint8_t *base = o->linearSource.contents;
++    NSUInteger srcLen = o->linearSource.length;
++    NSUInteger stgLen = o->linearStaging.length;
++    if (src && base && o->rows && o->sourceStride && o->stagingStride && o->rowBytes <= o->sourceStride &&
++        o->rowBytes <= o->stagingStride && o->sourceStart <= srcLen &&
++        (o->rows - 1) <= (srcLen - o->sourceStart) / o->sourceStride &&
++        o->rowBytes <= srcLen - (o->sourceStart + (o->rows - 1) * o->sourceStride) &&
++        (o->rows - 1) <= stgLen / o->stagingStride &&
++        o->rowBytes <= stgLen - (o->rows - 1) * o->stagingStride) {
++        hv_pvg_copy_rows(base + o->sourceStart, o->sourceStride, src, o->stagingStride, o->rows, o->rowBytes);
++    }
++    if (o->write_gen == gen) o->guest_stale = NO;
++    os_unfair_lock_unlock(&iosurface_sync_lock);
++}
++
+ static void readback_iosurface(HvObject *s, uint64_t gen) {
+     if (!s || !s->iosurface || !s->mapped) return;
+     os_unfair_lock_lock(&iosurface_sync_lock);
+@@ -1305,8 +1370,15 @@ static void sync_iosurface(HvObject *s) {
+     }
+     if (plane) {
+         static int told;
+-        if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu: texture %lux%lu format %lu on plane %u\n", h.mapping,
+-                                (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, plane);
++        if (told++ < 16) {
++            size_t hostRow = surface->iosurface ? IOSurfaceGetBytesPerRowOfPlane(surface->iosurface, plane) : 0;
++            size_t hostW = surface->iosurface ? IOSurfaceGetWidthOfPlane(surface->iosurface, plane) : 0;
++            size_t hostH = surface->iosurface ? IOSurfaceGetHeightOfPlane(surface->iosurface, plane) : 0;
++            NSUInteger expBytes = t.width * pixel_bytes(t.pixelFormat);
++            fprintf(stderr, "hengevm: pvg-metal: surface %llu: fourcc=%08x texture %lux%lu format %lu (rowBytes>=%lu) on plane %u (host %zux%zu row %zu)\n",
++                    h.mapping, surface->fourcc, (unsigned long)t.width, (unsigned long)t.height,
++                    (unsigned long)t.pixelFormat, (unsigned long)expBytes, plane, hostW, hostH, hostRow);
++        }
+     }
+     if (surface->iosurface) {
+         o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
+@@ -1315,8 +1387,12 @@ static void sync_iosurface(HvObject *s) {
+             o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
+         }
+     }
+-    else if (surface->object)
++    else if (surface->object) {
++        o->parent = surface;
++        o->follows = surface;
++        o->follows_generation = surface->generation;
+         o->object = [self linearTexture:t owner:o source:surface->object start:surface->first stride:surface->row];
++    }
+     if (!o->object) {
+         [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
+         t.storageMode = MTLStorageModePrivate;
+@@ -2329,6 +2405,10 @@ typedef struct {
+ }
+ 
+ - (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete readback:(NSArray *)readback {
++    [self commit:cb channel:ch stamp:stamp complete:complete readback:readback linearReadback:nil];
++}
++
++- (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete readback:(NSArray *)readback linearReadback:(NSArray *)linearReadback {
+     static int sync = -1; /* HV_PVG_SYNC: wait for the GPU after every batch */
+     if (sync < 0) sync = getenv("HV_PVG_SYNC") != NULL;
+     HvPvgLite *l = lite;
+@@ -2347,6 +2427,7 @@ typedef struct {
+             self->failed++;
+             fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
+         }
++        for (NSArray *pair in linearReadback) readback_linear_object(pair[0], [pair[1] unsignedLongLongValue]);
+         for (NSArray *pair in readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
+         if (self->perf_on && readback.count) perf_elapsed(self, PF_READBACK, completed, now_seconds());
+         if (complete) hv_pvg_lite_complete(l, ch, stamp);
+@@ -2385,20 +2466,12 @@ typedef struct {
+     static int tally = -1;
+     if (tally < 0) tally = getenv("HV_PVG_TALLY") != NULL;
+     NSMutableSet<HvObject *> *uploads = nil, *downloads = nil;
++    NSMutableArray *linearReadback = nil;
++    NSMutableSet<HvObject *> *linearReadbackSeen = nil;
+     HvObject *res_objs[128] = {nil};
+     for (uint32_t i = 0; i < nres; i++) {
+         HvObject *o = [self object:res[i * 2] task:task];
+         if (i < 128) res_objs[i] = o;
+-        HvObject *base = o;
+-        while (base && !base->linearStaging) base = base->parent;
+-        if (base) {
+-            if (!uploads) uploads = [NSMutableSet new];
+-            [uploads addObject:base];
+-            if (res[i * 2 + 1] & 2) {
+-                if (!downloads) downloads = [NSMutableSet new];
+-                [downloads addObject:base];
+-            }
+-        }
+         if (!o) continue;
+         if (o->mapped) {
+             double t = perf_on ? now_seconds() : 0;
+@@ -2410,20 +2483,63 @@ typedef struct {
+             sync_iosurface(o->surface);
+             if (perf_on) perf_elapsed(self, PF_SURFACE, t, now_seconds());
+         }
++        uint32_t flags = res[i * 2 + 1];
++        HvObject *base = o;
++        while (base && !base->linearStaging) base = base->parent;
++        if (base) {
++            BOOL guest_wrote = (flags & 1) != 0;
++            BOOL gpu_writes = (flags & 2) != 0;
++            if (guest_wrote) base->guest_stale = NO;
++            BOOL need_upload = !base->linear_host_valid || guest_wrote || !base->guest_stale;
++            if (need_upload) {
++                if (base->linearCpuCopy) {
++                    if (base->linear_host_valid && atomic_load(&inflight) > 0) [last_cb waitUntilCompleted];
++                    const uint8_t *src = base->linearSource.contents;
++                    uint8_t *dst = base->linearStaging.contents;
++                    if (src && dst && base->rows && base->sourceStride && base->stagingStride &&
++                        base->sourceStart <= base->linearSource.length &&
++                        (base->rows - 1) <= (base->linearSource.length - base->sourceStart) / base->sourceStride &&
++                        base->rowBytes <= base->linearSource.length - (base->sourceStart + (base->rows - 1) * base->sourceStride)) {
++                        hv_pvg_copy_rows(dst, base->stagingStride, src + base->sourceStart, base->sourceStride, base->rows, base->rowBytes);
++                    }
++                } else {
++                    if (!uploads) uploads = [NSMutableSet new];
++                    [uploads addObject:base];
++                }
++                base->linear_host_valid = YES;
++            }
++            if (gpu_writes) {
++                if (base->linearCpuCopy) {
++                    if (!linearReadbackSeen) linearReadbackSeen = [NSMutableSet new];
++                    if (![linearReadbackSeen containsObject:base]) {
++                        [linearReadbackSeen addObject:base];
++                        os_unfair_lock_lock(&iosurface_sync_lock);
++                        base->guest_stale = YES;
++                        uint64_t gen = ++base->write_gen;
++                        os_unfair_lock_unlock(&iosurface_sync_lock);
++                        if (!linearReadback) linearReadback = [NSMutableArray new];
++                        [linearReadback addObject:@[base, @(gen)]];
++                    }
++                } else {
++                    if (!downloads) downloads = [NSMutableSet new];
++                    [downloads addObject:base];
++                }
++            }
++        }
+         if (tally && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
+             static uint32_t seen[256];
+-            uint32_t f = res[i * 2 + 1] & 0xff, key = res[i * 2] & 0xff;
++            uint32_t f = flags & 0xff, key = res[i * 2] & 0xff;
+             if (seen[key] != f + 1) {
+                 seen[key] = f + 1;
+-                fprintf(stderr, "pvgres task %u ref %u mapped flags %x\n", task, res[i * 2], res[i * 2 + 1]);
++                fprintf(stderr, "pvgres task %u ref %u mapped flags %x\n", task, res[i * 2], flags);
+             }
+         }
+-        if (res[i * 2 + 1] & 1) o->guest_stale = NO, o->host_valid = NO; /* the guest wrote it */
++        if (flags & 1) o->guest_stale = NO, o->host_valid = NO; /* the guest wrote it */
+         if (o->guest_backed && !o->host_valid) {
+             if (!o->guest_stale) [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
+             o->host_valid = YES;
+         }
+-        if (res[i * 2 + 1] & 4) sync_after = YES;
++        if (flags & 4) sync_after = YES;
+     }
+     [blit endEncoding];
+     transferRows(cb, uploads, NO);
+@@ -2534,7 +2650,7 @@ typedef struct {
+         [back endEncoding];
+     }
+     double t1 = now_seconds();
+-    [self commit:cb channel:ch stamp:stamp complete:YES readback:readback];
++    [self commit:cb channel:ch stamp:stamp complete:YES readback:readback linearReadback:linearReadback];
+     double t2 = now_seconds();
+     encode_time += t1 - t_begin, gpu_wait_time += t2 - t1;
+     if (perf_on) {
+@@ -2544,7 +2660,7 @@ typedef struct {
+     if (++execs % 2000 == 0) {
+         static double t0;
+         if (!t0) t0 = now_seconds();
+-        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, now_seconds() - t0, encode_time, gpu_wait_time);
++        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, lib-cache %llu/%llu, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, (unsigned long long)lib_hits, (unsigned long long)lib_misses, now_seconds() - t0, encode_time, gpu_wait_time);
+         encode_time = gpu_wait_time = 0;
+     }
+     return YES;
+diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
+index e838e1c59c45ec08d36fe0915bd0a9e28a59336d..163355854bb614b5c8bbc51fdaf9d8a930d15bd9 100644
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -16,6 +16,7 @@ enum EngineTuning {
+     static let cpuProfileKey = "henge.perf.cpuProfile"
+     static let metalProfileKey = "henge.perf.metalProfile"
+     static let compactJitMetadataKey = "henge.perf.compactJitMetadata"
++    static let stageLinearKey = "henge.perf.stageLinear"
+ 
+     static let defaults: [String: String] = [
+         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
+@@ -30,6 +31,7 @@ enum EngineTuning {
+         "HV_JIT_DEDUP": "1",
+         "HV_STATS_DETAIL": "0",
+         "HV_PVG_DRAWABLES": "3",
++        "HV_PVG_STAGE_LINEAR": "1",
+         "HV_PVG_PERF": "0",
+         "HV_STATS": "0",       // detailed CPU/MMU profiling adds work per event; opt in via henge-env.txt
+     ]
+@@ -68,6 +70,7 @@ enum EngineTuning {
+             env["HV_KICK_US"] = String(d.integer(forKey: kickIntervalKey))
+         }
+         if (d.object(forKey: thermalKickKey) as? Bool) == false { env["HV_THERMAL_KICK"] = "0" }
++        if (d.object(forKey: stageLinearKey) as? Bool) == false { env["HV_PVG_STAGE_LINEAR"] = "0" }
+         if d.integer(forKey: drawableCountKey) == 2 { env["HV_PVG_DRAWABLES"] = "2" }
+         if d.bool(forKey: cpuProfileKey) { env["HV_STATS"] = "5" }
+         if d.bool(forKey: metalProfileKey) { env["HV_PVG_PERF"] = "1" }
+diff --git a/ios/Henge/JIT/JITBootstrap.swift b/ios/Henge/JIT/JITBootstrap.swift
+index d6b7e3fe38e0a77026a17e1994efa2200ee13d21..b02c6e72d2ef02fa947423fa3a6f6081001f615e 100644
+--- a/ios/Henge/JIT/JITBootstrap.swift
++++ b/ios/Henge/JIT/JITBootstrap.swift
+@@ -90,7 +90,7 @@ enum JITBootstrap {
+         let cap = physMB < 10_000 ? (allowLarger ? 1536 : 1024) : 1792
+         chosen = min(rawChoice, cap)
+         if chosen != rawChoice {
+-            HengeLog.log("jit", "capping stored codeCacheMB \(rawChoice) -> \(chosen) MB on \(physMB) MiB host")
++            HengeLog.log("jit", "capping stored codeCacheMB \(rawChoice) -> \(chosen) MB on \(physMB) MiB host (exp=\(largeExperiment) compact=\(compact) limitMB=\(Entitlements.memoryLimitAtLaunch >> 20) live=\(inLiveContainer))")
+         } else if physMB < 10_000 && chosen > 1024 {
+             HengeLog.log("jit", "experimental \(chosen) MB cache on 8 GB host: reduce guest RAM before boot")
+         }
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+index 210a1bf9c1619af9ee399ee0dcee83db2dab883c..2ee1120a4dd60352b4711d50c04064d1370a2c99 100644
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -24,6 +24,7 @@ struct SettingsView: View {
+     @AppStorage(EngineTuning.kickIntervalKey) private var kickInterval = 1000
+     @AppStorage(EngineTuning.drawableCountKey) private var drawableCount = 3
+     @AppStorage(EngineTuning.thermalKickKey) private var thermalKick = true
++    @AppStorage(EngineTuning.stageLinearKey) private var stageLinear = true
+     @AppStorage(EngineTuning.largeCacheExperimentKey) private var largeCacheExperiment = false
+     @AppStorage(EngineTuning.cpuProfileKey) private var cpuProfile = false
+     @AppStorage(EngineTuning.metalProfileKey) private var metalProfile = false
+@@ -170,6 +171,7 @@ struct SettingsView: View {
+                         Text("2 (low latency)").tag(2)
+                     }
+                     Toggle("Adaptive thermal polling", isOn: $thermalKick)
++                    Toggle("Linear texture staging (alignment workaround)", isOn: $stageLinear)
+                     Toggle("Light CPU profiling (5 s)", isOn: $cpuProfile)
+                     Toggle("Metal profiling (5 s)", isOn: $metalProfile)
+                     Text("Applies on the next Mac boot. Disable profiling for normal use. If timing or rendering regresses, disable adaptive polling and restore 1 ms and 3 drawables.")
+@@ -187,7 +189,15 @@ struct SettingsView: View {
+                         Text("1.75 GB").tag(1792)
+                     }
+                     if ProcessInfo.processInfo.physicalMemory < (10_000 << 20) {
++                        let limitOK = Entitlements.memoryLimitAtLaunch >= (5_500 << 20)
++                        let inLive = Bundle.main.bundleIdentifier?.lowercased().contains("livecontainer") == true
++                        let allowLarge = largeCacheExperiment && compactJitMetadata && limitOK && !inLive &&
++                            ProcessInfo.processInfo.physicalMemory >= (7_000 << 20)
++                        let effectiveCacheMB = min(codeCacheMB, allowLarge ? 1536 : 1024)
+                         Toggle("Allow larger JIT cache on 8 GB devices (experimental)", isOn: $largeCacheExperiment)
++                        Text("Active at next app launch: \(effectiveCacheMB) MB" + (effectiveCacheMB < codeCacheMB ? " (capped from \(codeCacheMB) MB; enable experimental toggle and compact metadata)" : ""))
++                            .font(.footnote)
++                            .foregroundStyle(effectiveCacheMB < codeCacheMB ? Color.orange : Color.secondary)
+                         Text("Keep 1 GB for normal use. To test 1.25–1.5 GB, enable compact metadata and reduce guest RAM to 4 GB first. Restart the app (not just macOS); larger caches may cause memory-pressure termination.")
+                             .font(.footnote).foregroundStyle(.secondary)
+                     }
+diff --git a/tests/test_271_policy.c b/tests/test_271_policy.c
+index fbf18e8f5d676c933cdb3d300c1d6e5786c0b96d..c76d8670c323de06ae2a9b7e9c52863d76045b1e 100644
+--- a/tests/test_271_policy.c
++++ b/tests/test_271_policy.c
+@@ -1,7 +1,9 @@
+ #include <assert.h>
+ #include <stdint.h>
++#include <string.h>
+ #include "../host/kick_policy.h"
+ #include "../devices/pvg_linear_layout.h"
++#include "../devices/pvg_perf.h"
+ int main(void) {
+     assert(hv_kick_interval(1000, 0, 0) == 1000);
+     assert(hv_kick_interval(1000, 0, 1) == 2000);
+@@ -14,5 +16,24 @@ int main(void) {
+     assert(hv_linear_layout(UINT64_MAX,1,4,0,64,1024,64) == HV_LINEAR_ROW);
+     assert(hv_linear_layout(1,UINT64_MAX,4,0,64,1024,64) == HV_LINEAR_BOUNDS);
+     assert(hv_linear_layout(1,1,4,UINT64_MAX-63,64,1024,64) == HV_LINEAR_BOUNDS);
++    /* Build 273: 4-byte-unaligned R8/A8 linear staging layouts (format 10 and format 1). */
++    assert(hv_linear_layout(14,14,1,4032,16,16384,64) == HV_LINEAR_ALIGNMENT);
++    assert(hv_linear_layout(14,14,1,4032,16,16384,0) == HV_LINEAR_OK);
++    assert(hv_linear_layout(13,10,1,0,32,16384,64) == HV_LINEAR_ALIGNMENT);
++    assert(hv_linear_layout(13,10,1,0,32,16384,0) == HV_LINEAR_OK);
++    unsigned char guest[14 * 16], staging[14 * 64], roundtrip[14 * 16];
++    memset(guest, 0xCC, sizeof guest);
++    memset(staging, 0x00, sizeof staging);
++    memset(roundtrip, 0xCC, sizeof roundtrip);
++    for (size_t y = 0; y < 14; y++)
++        for (size_t x = 0; x < 14; x++)
++            guest[y * 16 + x] = (unsigned char)((y * 14 + x) & 0xff);
++    hv_pvg_copy_rows(staging, 64, guest, 16, 14, 14);
++    for (size_t y = 0; y < 14; y++) {
++        assert(!memcmp(staging + y * 64, guest + y * 16, 14));
++        for (size_t x = 14; x < 64; x++) assert(staging[y * 64 + x] == 0);
++    }
++    hv_pvg_copy_rows(roundtrip, 16, staging, 64, 14, 14);
++    assert(!memcmp(roundtrip, guest, sizeof guest));
+     return 0;
+ }
+diff --git a/tests/test_engine_tuning.swift b/tests/test_engine_tuning.swift
+index 9da512d7e6b2d9bf8f0efdfee6af07df4e732efd..fe9ddaf0327434beede07475a40f993eea8bec0a 100644
+--- a/tests/test_engine_tuning.swift
++++ b/tests/test_engine_tuning.swift
+@@ -40,15 +40,19 @@ struct EngineTuningTests {
+         expect(environment("HV_QOS") == "init", "Guest CPUs start below interactive priority by default")
+         expect(environment("HV_KICK_US") == "1000", "Default kicker unchanged")
+         expect(environment("HV_PVG_DRAWABLES") == "3", "Default display unchanged")
++        expect(environment("HV_PVG_STAGE_LINEAR") == "1", "Linear staging is on by default")
+         expect(environment("HV_PVG_PERF") == "0", "Profiling is opt-in")
+         expect(environment("HV_THERMAL_KICK") == "1", "Adaptive thermal polling is on")
+         expect(environment("HV_STATS_DETAIL") == "0", "Avoid expensive full scans by default")
+         expect(environment("HV_JIT_DEDUP") == "1", "Advisory translation deduplication is on")
+         expect(environment("HV_WFI_SPIN") == "0", "Idle sleep is the default")
+         preferences.set(false, forKey: EngineTuning.thermalKickKey)
++        preferences.set(false, forKey: EngineTuning.stageLinearKey)
+         EngineTuning.apply(defaults: preferences, documents: documents)
+         expect(environment("HV_THERMAL_KICK") == "0", "Thermal adaptation can be disabled")
++        expect(environment("HV_PVG_STAGE_LINEAR") == "0", "Linear staging can be disabled")
+         preferences.removeObject(forKey: EngineTuning.thermalKickKey)
++        preferences.removeObject(forKey: EngineTuning.stageLinearKey)
+         preferences.set(2000, forKey: EngineTuning.kickIntervalKey)
+         preferences.set(2, forKey: EngineTuning.drawableCountKey)
+         preferences.set(true, forKey: EngineTuning.cpuProfileKey)
