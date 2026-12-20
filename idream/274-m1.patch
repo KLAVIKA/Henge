@@ -1,0 +1,668 @@
+diff --git a/core/machine.c b/core/machine.c
+index 39a7355..794ef9d 100644
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -303,6 +303,8 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
+             __atomic_sub_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
+         } else if (spins > 200) {
+             sched_yield();
++        } else {
++            __asm__ volatile("yield" ::: "memory");
+         }
+     }
+     if (s) {
+diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
+index 36d57f8..7b35738 100644
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -142,6 +142,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
+     NSMutableData *shared_hashes;
+     /* A heap: private memory, a buffer over all of it. */
+     id<MTLBuffer> heap_whole;
++    BOOL heap_untracked;
++    uint64_t fn_hash_lo, fn_hash_hi;
+     /* A heap's or a private texture's copy in guest memory, and which side has the newest bytes. */
+     id<MTLBuffer> guest_copy;
+     BOOL host_valid, guest_stale;
+@@ -182,7 +184,9 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
+     NSMutableDictionary<NSString *, NSMutableData *> *planar_hashes; /* and what its planes held when last copied */
+     NSMutableSet<NSString *> *complaints;
+     uint64_t execs, draws, heap_bytes, synced, remaps;
+-    uint64_t lib_hits, lib_misses;
++    uint64_t lib_hits, lib_misses, pipe_hits, pipe_misses;
++    id<MTLEvent> heap_event;
++    uint64_t heap_event_val;
+     _Atomic uint64_t failed;
+     /* Work the GPU has not finished. Stamps are given back in the order they came: the
+        GPU's completion handlers run in the order of commit. */
+@@ -202,6 +206,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
+     double encode_time, gpu_wait_time;
+     BOOL pipeline_set; /* in the open encoder */
+     BOOL tess_factors; /* so is a tessellation factor buffer */
++    BOOL compute_imageblock_set, compute_needs_imageblock, compute_dispatched, compute_touched_heap;
+     uint32_t pre_raster_samples, pre_imageblock, pre_threadgroup, pre_tile_w, pre_tile_h; /* for the next pass */
+     BOOL tracing; /* HV_PVG_TRACE_FILE exists: say what each exec draws */
+     /* The newest frame, BGRA, for hv_pvg_metal_frame, and the same without the pointer on it. */
+@@ -225,6 +230,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
+     __weak CAMetalLayer *prepared_layer; /* presenter only: each target needs its own setup */
+     id<MTLRenderPipelineState> screen_pipe, linear_pipe, cursor_pipe;
+     NSCache<NSData *, id<MTLLibrary>> *libraries;
++    NSCache<NSData *, id> *pipelines;
+     id<MTLFunction> stand_in; /* computeStandIn */
+     id<MTLTexture> cursor_tex;
+     id<MTLSamplerState> screen_sampler, cursor_sampler;
+@@ -262,6 +268,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
+     uint32_t task;
+     NSString *failure;
+     id standIn; /* what a failed function lookup returns: nil, except for compute pipelines (makeSerialized) */
++    NSMutableData *fn_keys; /* 128-bit hashes of resolved functions for pipeline cache keys */
+ }
+ @end
+ 
+@@ -525,6 +532,10 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
+         if (!failure) failure = [NSString stringWithFormat:@"function %llu", ref];
+         return standIn;
+     }
++    if (fn_keys) {
++        uint64_t pair[2] = {o->fn_hash_lo, o->fn_hash_hi};
++        [fn_keys appendBytes:pair length:sizeof pair];
++    }
+     return o->object;
+ }
+ @end
+@@ -615,7 +626,31 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+     [copy endEncoding];
+ }
+ 
+-- (id)makeFunction:(uint64_t)at task:(uint32_t)task {
++static BOOL shader_dump_enabled(void) {
++    const char *sd = getenv("HV_SHADER_DUMP");
++    return sd && atoi(sd) != 0;
++}
++
++static void hash_bytes_128(const uint8_t *p, size_t len, uint64_t *lo, uint64_t *hi) {
++    uint64_t h1 = 0xcbf29ce484222325ull;
++    uint64_t h2 = 0x9e3779b97f4a7c15ull ^ (uint64_t)len;
++    size_t i = 0;
++    for (; i + 8 <= len; i += 8) {
++        uint64_t v;
++        memcpy(&v, p + i, 8);
++        h1 = (h1 ^ v) * 0x100000001b3ull;
++        h2 = (h2 ^ (v + 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull;
++        h2 ^= h2 >> 31;
++    }
++    for (; i < len; i++) {
++        h1 = (h1 ^ p[i]) * 0x100000001b3ull;
++        h2 = (h2 ^ p[i]) * 0xbf58476d1ce4e5b9ull;
++    }
++    *lo = h1;
++    *hi = h2;
++}
++
++- (id)makeFunction:(uint64_t)at task:(uint32_t)task owner:(HvObject *)owner {
+     if (getenv("HV_PVG_FAIL_LIBS")) { /* testing: every library refused, as an OS that cannot load them does */
+         [self complain:@"library: refused (HV_PVG_FAIL_LIBS)"];
+         return nil;
+@@ -624,6 +659,7 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+     if (hv_pvg_lite_task_read(lite, task, at, &h, sizeof h)) return nil;
+     NSMutableData *lib = [NSMutableData dataWithLength:h.len];
+     if (hv_pvg_lite_task_read(lite, task, h.off, lib.mutableBytes, h.len)) return nil;
++    if (owner) hash_bytes_128(lib.bytes, lib.length, &owner->fn_hash_lo, &owner->fn_hash_hi);
+     /* iOS 17 refuses macOS's libraries as they are (a macOS 15 build, AIR 2.7): relabelled as iOS 17 ones
+        (devices/metallib.c), header and the bitcode's target, it loads them. Stage 1 (the header alone) is not
+        tried after the library as sent: iOS 17 loads such a library, but every pipeline made from it then fails
+@@ -639,10 +675,10 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+     }
+     if (!libraries) {
+         libraries = [NSCache new];
+-        libraries.countLimit = 128;
+-        libraries.totalCostLimit = 24 << 20;
++        libraries.countLimit = 256;
++        libraries.totalCostLimit = 32 << 20;
+     }
+-    BOOL reuseLibrary = !tracing && !getenv("HV_SHADER_DUMP") && h.len <= (1u << 20);
++    BOOL reuseLibrary = !tracing && !shader_dump_enabled() && h.len <= (1u << 20);
+     id<MTLLibrary> hit = reuseLibrary ? [libraries objectForKey:lib] : nil;
+     if (hit) {
+         lib_hits++;
+@@ -651,7 +687,7 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+     if (reuseLibrary) lib_misses++;
+     NSError *err = nil, *first_err = nil;
+     id<MTLLibrary> library = nil;
+-    int last_stage = no_relabel ? 0 : start_stage >= 3 ? 3 : 2, loaded_at = -1;
++    int last_stage = no_relabel ? 0 : start_stage >= 3 ? 3 : 2;
+     for (int stage = no_relabel ? 0 : start_stage; stage <= last_stage && !library; stage = stage ? stage + 1 : 2) {
+         NSMutableData *try = lib;
+         if (stage) {
+@@ -663,7 +699,6 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+         dispatch_data_t data = dispatch_data_create(try.bytes, try.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+         err = nil;
+         library = [device newLibraryWithData:data error:&err];
+-        if (library) loaded_at = stage;
+         if (!library && !first_err) first_err = err;
+         if (library && (stage != start_stage || (stage && first_err == nil && !getenv("HV_PVG_RELABEL_QUIET")))) {
+             [self complain:[NSString stringWithFormat:@"library: loaded relabelled for iOS 17 (stage %d; as sent: %@)", stage,
+@@ -677,14 +712,9 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+         [self complain:[NSString stringWithFormat:@"library: %@", (first_err ?: err).localizedDescription]];
+         return nil;
+     }
+-    {   /* m4 fork: while tracing, keep each library macOS sends, to read its shaders on a Mac. Also, unless
+-           HV_SHADER_DUMP=0, the first 48 that had to be relabelled (Documents/shaders, as sent): what an OS that
+-           refuses them was sent, for relabelling to be checked against on a Mac. */
+-        static int relabelled_kept = 0;
+-        const char *tf = getenv("HV_PVG_TRACE_FILE"), *sd = getenv("HV_SHADER_DUMP");
+-        int keep = sd ? atoi(sd) != 0 : loaded_at > 0 && relabelled_kept < 48;
+-        if (keep && !sd) relabelled_kept++;
+-        if (tf && keep) {
++    {   /* Dump metallib files only when tracing is active or HV_SHADER_DUMP=1 is explicitly requested. */
++        const char *tf = getenv("HV_PVG_TRACE_FILE");
++        if (tf && (shader_dump_enabled() || tracing)) {
+             NSString *dir = [[[NSString stringWithUTF8String:tf] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"shaders"];
+             [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+             NSString *name = [NSString stringWithFormat:@"%@-%llx.metallib", library.functionNames.firstObject ?: @"lib", (unsigned long long)at];
+@@ -702,9 +732,12 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+     const uint32_t *w = all.bytes;
+     uint32_t tag = w[0];
+     if (tag == 0xe || tag == 0x33) { /* render or tile pipeline: {tag, size, ref, length, data} */
++        if (size < 16 || (uint64_t)w[3] > size - 16) return nil;
+         id<HvMetalSPI> spi = (id)device;
+         HvContext *ctx = [HvContext new];
+         ctx->replay = self, ctx->task = task;
++        BOOL usePipeCache = !shader_dump_enabled();
++        if (usePipeCache) ctx->fn_keys = [NSMutableData dataWithCapacity:32];
+         dispatch_data_t data = dispatch_data_create((const uint8_t *)all.bytes + 16, w[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+         id descriptor = tag == 0xe ? [spi newRenderPipelineDescriptorWithSerializedData:data deserializationContext:ctx]
+                                    : [spi newTileRenderPipelineDescriptorWithSerializedData:data deserializationContext:ctx];
+@@ -712,11 +745,28 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+             [self complain:[NSString stringWithFormat:@"pipeline descriptor %u: %@", tag, ctx->failure]];
+             return nil;
+         }
++        NSMutableData *pipeKey = nil;
++        if (usePipeCache) {
++            if (!pipelines) {
++                pipelines = [NSCache new];
++                pipelines.countLimit = 512;
++            }
++            pipeKey = [NSMutableData dataWithCapacity:4 + w[3] + ctx->fn_keys.length];
++            [pipeKey appendBytes:&tag length:4];
++            [pipeKey appendBytes:(const uint8_t *)all.bytes + 16 length:w[3]];
++            [pipeKey appendData:ctx->fn_keys];
++            id cached = [pipelines objectForKey:pipeKey];
++            if (cached) {
++                pipe_hits++;
++                return cached;
++            }
++            pipe_misses++;
++        }
+         NSError *err = nil;
+         id state = tag == 0xe ? [device newRenderPipelineStateWithDescriptor:descriptor error:&err]
+                               : [device newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&err];
+         if (!state) [self complain:[NSString stringWithFormat:@"pipeline %u: %@", tag, err.localizedDescription]];
+-        if (tag == 0xe && getenv("HV_SHADER_DUMP") && atoi(getenv("HV_SHADER_DUMP"))) { /* m4 fork: blend state as this iOS read it */
++        if (tag == 0xe && shader_dump_enabled()) { /* m4 fork: blend state as this iOS read it */
+             MTLRenderPipelineDescriptor *rp = descriptor;
+             for (int i = 0; i < 4; i++) {
+                 MTLRenderPipelineColorAttachmentDescriptor *c = rp.colorAttachments[i];
+@@ -728,16 +778,25 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+                         (unsigned long)c.writeMask);
+             }
+         }
+-        if (state && tag == 0xe && getenv("HV_PVG_TRACE_FILE")) {
+-            MTLRenderPipelineDescriptor *rp = descriptor;
+-            objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name, rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat, (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
++        if (state && getenv("HV_PVG_TRACE_FILE")) {
++            if (tag == 0xe) {
++                MTLRenderPipelineDescriptor *rp = descriptor;
++                objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name, rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat, (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
++            } else {
++                MTLTileRenderPipelineDescriptor *tp = descriptor;
++                objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"tile %@ -> fmt %lu", tp.tileFunction.name, (unsigned long)tp.colorAttachments[0].pixelFormat], OBJC_ASSOCIATION_RETAIN);
++            }
+         }
++        if (state && pipeKey) [pipelines setObject:state forKey:[pipeKey copy]];
+         return state;
+     }
+     if (tag == 0xb) { /* compute pipeline: {tag, size, ref, length, data} */
++        if (size < 16 || (uint64_t)w[3] > size - 16) return nil;
+         id<HvMetalSPI> spi = (id)device;
+         HvContext *ctx = [HvContext new];
+         ctx->replay = self, ctx->task = task;
++        BOOL usePipeCache = !shader_dump_enabled();
++        if (usePipeCache) ctx->fn_keys = [NSMutableData dataWithCapacity:16];
+         dispatch_data_t data = dispatch_data_create((const uint8_t *)all.bytes + 16, w[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+         ctx->standIn = [self computeStandIn];
+         id descriptor = [spi newComputePipelineDescriptorWithSerializedData:data deserializationContext:ctx];
+@@ -745,10 +804,30 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+             [self complain:[NSString stringWithFormat:@"compute descriptor: %@", ctx->failure]];
+             return nil;
+         }
++        NSMutableData *pipeKey = nil;
++        if (usePipeCache) {
++            if (!pipelines) {
++                pipelines = [NSCache new];
++                pipelines.countLimit = 512;
++            }
++            pipeKey = [NSMutableData dataWithCapacity:4 + w[3] + ctx->fn_keys.length];
++            [pipeKey appendBytes:&tag length:4];
++            [pipeKey appendBytes:(const uint8_t *)all.bytes + 16 length:w[3]];
++            [pipeKey appendData:ctx->fn_keys];
++            id cached = [pipelines objectForKey:pipeKey];
++            if (cached) {
++                pipe_hits++;
++                return cached;
++            }
++            pipe_misses++;
++        }
+         NSError *err = nil;
+         id state = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&err];
+         if (!state) [self complain:[NSString stringWithFormat:@"compute pipeline: %@", err.localizedDescription]];
+-        else objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"compute %@", [[descriptor computeFunction] name]], OBJC_ASSOCIATION_RETAIN);
++        else {
++            objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"compute %@", [[descriptor computeFunction] name]], OBJC_ASSOCIATION_RETAIN);
++            if (pipeKey) [pipelines setObject:state forKey:[pipeKey copy]];
++        }
+         return state;
+     }
+     if (tag == 3) { /* sampler: {tag, size, ref, bits, lod min, lod max, ...} */
+@@ -808,16 +887,22 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+     d.size = (NSUInteger)h.length;
+     d.type = MTLHeapTypePlacement;
+     d.storageMode = MTLStorageModePrivate;
+-    d.hazardTrackingMode = h.flags & 2 ? MTLHazardTrackingModeTracked : MTLHazardTrackingModeDefault;
++    /* Placement heaps default to Untracked in Metal, which lets async render/compute
++       command buffers race on CoreAnimation blur textures. Track them when supported,
++       and fall back to explicit MTLEvent ordering if the GPU refuses tracked heaps. */
++    d.hazardTrackingMode = MTLHazardTrackingModeTracked;
+     id<MTLHeap> heap = [device newHeapWithDescriptor:d];
+-    if (!heap && d.hazardTrackingMode == MTLHazardTrackingModeTracked) { /* not every GPU tracks placement heaps */
++    BOOL untracked = NO;
++    if (!heap) { /* not every GPU tracks placement heaps */
+         d.hazardTrackingMode = MTLHazardTrackingModeDefault;
+         heap = [device newHeapWithDescriptor:d];
++        untracked = YES;
+         [self complain:@"placement heaps here cannot be tracked"];
+     }
+     if (!heap) { [self complain:[NSString stringWithFormat:@"heap of %llu bytes failed", h.length]]; return; }
+     o->object = heap;
+-    o->heap_whole = [heap newBufferWithLength:(NSUInteger)h.length options:MTLResourceStorageModePrivate offset:0];
++    o->heap_untracked = untracked;
++    o->heap_whole = [heap newBufferWithLength:(NSUInteger)h.length options:heap.resourceOptions offset:0];
+     o->length = (h.length + 0x3fff) & ~0x3fffull;
+     o->vpage = h.vpage;
+     o->guest_backed = YES;
+@@ -832,7 +917,8 @@ static void transferRows(id<MTLCommandBuffer> cb, NSSet<HvObject *> *objects, BO
+     HvObject *parent = [self object:h.heap task:task];
+     id<MTLHeap> heap = parent ? parent->object : nil;
+     o->parent = parent;
+-    o->object = [heap newBufferWithLength:(NSUInteger)h.length options:MTLResourceStorageModePrivate offset:(NSUInteger)h.offset];
++    MTLResourceOptions opts = heap ? heap.resourceOptions : MTLResourceStorageModePrivate;
++    o->object = [heap newBufferWithLength:(NSUInteger)h.length options:opts offset:(NSUInteger)h.offset];
+     if (!o->object) {
+         [self complain:[NSString stringWithFormat:@"heap buffer: %llu bytes at %llu of ref %u failed", h.length, h.offset, h.heap]];
+         o->object = [device newBufferWithLength:(NSUInteger)h.length options:MTLResourceStorageModePrivate];
+@@ -987,15 +1073,22 @@ static IOSurfaceRef make_iosurface(HvObject *to, const uint8_t *desc, uint64_t a
+         to->plane_from[i] = off, to->plane_row[i] = row, to->plane_h[i] = h;
+         at += row * h;
+     }
+-    NSDictionary *props = @{(__bridge id)kIOSurfaceWidth: @(width), (__bridge id)kIOSurfaceHeight: @(height), (__bridge id)kIOSurfacePixelFormat: @(fourcc),
+-                            (__bridge id)kIOSurfaceAllocSize: @(alloc), (__bridge id)kIOSurfacePlaneInfo: info};
++    /* Video decoder surfaces with leading padding (420v/420f/x420) are rejected by IOSurfaceCreate
++       with raw guest offsets; request packed planes directly to avoid a wasted failed kernel call. */
++    BOOL skip_padded = planes >= 2 && to->plane_from[0] > 0 &&
++                       (fourcc == '420v' || fourcc == '420f' || fourcc == 'x420');
+     BOOL used_plain_fallback = NO;
+-    IOSurfaceRef made = IOSurfaceCreate((__bridge CFDictionaryRef)props);
++    IOSurfaceRef made = nil;
++    if (!skip_padded) {
++        NSDictionary *props = @{(__bridge id)kIOSurfaceWidth: @(width), (__bridge id)kIOSurfaceHeight: @(height), (__bridge id)kIOSurfacePixelFormat: @(fourcc),
++                                (__bridge id)kIOSurfaceAllocSize: @(alloc), (__bridge id)kIOSurfacePlaneInfo: info};
++        made = IOSurfaceCreate((__bridge CFDictionaryRef)props);
++    }
+     if (!made) {
+         /* Video formats can refuse the guest's padding: request packed planes instead. */
+         NSDictionary *plain_props = @{(__bridge id)kIOSurfaceWidth: @(width), (__bridge id)kIOSurfaceHeight: @(height), (__bridge id)kIOSurfacePixelFormat: @(fourcc), (__bridge id)kIOSurfacePlaneInfo: plain};
+         made = IOSurfaceCreate((__bridge CFDictionaryRef)plain_props);
+-        used_plain_fallback = made != nil;
++        used_plain_fallback = made != nil && !skip_padded;
+     }
+     if (made) {
+         to->plane_count = planes;
+@@ -1463,7 +1556,7 @@ static void sync_iosurface(HvObject *s) {
+     case OBJ_BUFFER: [self makeBuffer:o at:at task:task]; break;
+     case OBJ_TEXTURE: case 3: /* 3: macOS 13's driver, the same {length, page, layout, mips, record} entry */
+         [self makeTexture:o at:at size:size task:task]; break;
+-    case OBJ_FUNCTION: o->object = [self makeFunction:at task:task]; break;
++    case OBJ_FUNCTION: o->object = [self makeFunction:at task:task owner:o]; break;
+     case OBJ_SERIALIZED: o->object = [self makeSerialized:at length:size task:task]; break;
+     case OBJ_LINEAR_TEXTURE: case 9: [self makeLinearTexture:o at:at size:size task:task]; break;
+     case 13: [self makeHeap:o at:at task:task]; break;
+@@ -2150,6 +2243,7 @@ typedef struct {
+     case 214: /* barriers: encoders here are in order, and each exec is waited for */
+     case 215:
+         [e memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++        compute_dispatched = NO;
+         break;
+     case 212: {
+         id f = [self get:U32(0) task:task];
+@@ -2165,7 +2259,9 @@ typedef struct {
+         id state = [self get:U32(0) task:task];
+         if (state) [e setComputePipelineState:state];
+         pipeline_set = state != nil;
+-        if (tracing) fprintf(stderr, "trace:  pipeline %u %s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String]);
++        compute_needs_imageblock = state && [(id<MTLComputePipelineState>)state imageblockMemoryLengthForDimensions:MTLSizeMake(32, 32, 1)] > 0;
++        if (tracing) fprintf(stderr, "trace:  pipeline %u %s%s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String],
++                             compute_needs_imageblock ? " [imageblock]" : "");
+         break;
+     }
+     case 203: {
+@@ -2175,7 +2271,9 @@ typedef struct {
+         id strong[31];
+         NSUInteger offsets[31];
+         for (uint32_t i = 0; i < count; i++) {
+-            strong[i] = [self get:U32(8 + i * 12) task:task];
++            HvObject *xo = [self object:U32(8 + i * 12) task:task];
++            if (xo && (xo->heap_whole || (xo->parent && xo->parent->heap_whole))) compute_touched_heap = YES;
++            strong[i] = xo ? xo->object : nil;
+             buffers[i] = strong[i];
+             offsets[i] = (NSUInteger)U64(12 + i * 12);
+         }
+@@ -2199,13 +2297,17 @@ typedef struct {
+         if (count > 128) break;
+         __unsafe_unretained id<MTLTexture> items[128];
+         id strong[128];
++        __unsafe_unretained HvObject *objs[128];
+         for (uint32_t i = 0; i < count; i++) {
+-            strong[i] = [self get:U32(8 + i * 4) task:task];
++            HvObject *xo = [self object:U32(8 + i * 4) task:task];
++            objs[i] = xo;
++            if (xo && (xo->heap_whole || (xo->parent && xo->parent->heap_whole))) compute_touched_heap = YES;
++            strong[i] = xo ? xo->object : nil;
+             items[i] = strong[i];
+         }
+         if (tracing) for (uint32_t i = 0; i < count; i++) {
+             id<MTLTexture> x = strong[i];
+-            HvObject *xo = [self object:U32(8 + i * 4) task:task];
++            HvObject *xo = objs[i];
+             fprintf(stderr, "trace:  ctex %u ref %u %lux%lu fmt %lu type %u surface %s\n", index + i, U32(8 + i * 4), (unsigned long)x.width,
+                     (unsigned long)x.height, (unsigned long)x.pixelFormat, xo ? xo->entry[0] & 0xff : 0, xo && xo->surface ? "yes" : "no");
+         }
+@@ -2228,17 +2330,48 @@ typedef struct {
+     case 200: case 202: {
+         MTLSize a, b;
+         memcpy(&a, r.p, sizeof a), memcpy(&b, r.p + sizeof a, sizeof b);
++        if (compute_needs_imageblock && !compute_imageblock_set && b.width && b.height) {
++            NSUInteger iw = (b.width + 15) & ~(NSUInteger)15;
++            NSUInteger ih = (b.height + 15) & ~(NSUInteger)15;
++            if (iw > 32) iw = 32;
++            if (ih > 32) ih = 32;
++            [e setImageblockWidth:iw height:ih];
++            compute_imageblock_set = YES;
++            if (tracing) fprintf(stderr, "trace:  auto-imageblock %lu x %lu\n", (unsigned long)iw, (unsigned long)ih);
++        }
++        if (compute_dispatched && compute_touched_heap)
++            [e memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+         if (tracing) fprintf(stderr, "trace:  dispatch %u %lux%lux%lu by %lux%lux%lu\n", tag, (unsigned long)a.width, (unsigned long)a.height,
+                              (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth);
+         if (tag == 200) [e dispatchThreadgroups:a threadsPerThreadgroup:b];
+         else [e dispatchThreads:a threadsPerThreadgroup:b];
++        compute_dispatched = YES;
+         break;
+     }
+-    case 216: /* {width, height} of the imageblock, 32x32 from macOS 27's glass and blur kernels: without it their
+-                 imageblock memory is undefined, and toolbars came out black with coloured blocks */
+-        if (r.size >= 8 && U32(0) && U32(4) && U32(0) <= 256 && U32(4) <= 256) [e setImageblockWidth:U32(0) height:U32(4)];
++    case 216: { /* {width, height} of the imageblock (32-bit or 64-bit pair), 32x32 from macOS glass and blur kernels:
++                   without it their imageblock memory is undefined and regions come out black with coloured blocks */
++        uint64_t iw = 0, ih = 0;
++        if (r.size >= 16 && U32(4) == 0 && U32(12) == 0) {
++            iw = U64(0);
++            ih = U64(8);
++        } else if (r.size >= 8) {
++            iw = U32(0);
++            ih = U32(4);
++        }
++        if (iw && ih && iw <= 256 && ih <= 256) {
++            [e setImageblockWidth:(NSUInteger)iw height:(NSUInteger)ih];
++            compute_imageblock_set = YES;
++        }
++        if (tracing) fprintf(stderr, "trace:  imageblock %llu x %llu (size %u)\n",
++                             (unsigned long long)iw, (unsigned long long)ih, r.size);
+         break;
++    }
+     case 219: /* not a command the framework knows either, though the guest sends it */
++        if (tracing) {
++            fprintf(stderr, "trace:  compute 219 size %u:", r.size);
++            for (uint32_t k = 0; k + 4 <= r.size && k < 32; k += 4) fprintf(stderr, " %08x", U32(k));
++            fprintf(stderr, "\n");
++        }
+         break;
+     default:
+         [self complain:[NSString stringWithFormat:@"compute command %u (%u bytes) skipped", tag, r.size]];
+@@ -2465,19 +2598,31 @@ typedef struct {
+     NSMutableArray *linearReadback = nil;
+     NSMutableSet<HvObject *> *linearReadbackSeen = nil;
+     HvObject *res_objs[128] = {nil};
++    __unsafe_unretained HvObject *synced_surfaces[16];
++    uint32_t synced_surface_count = 0;
++    BOOL touches_untracked_heap = NO;
+     for (uint32_t i = 0; i < nres; i++) {
+         HvObject *o = [self object:res[i * 2] task:task];
+         if (i < 128) res_objs[i] = o;
+         if (!o) continue;
++        if (o->heap_untracked || (o->parent && o->parent->heap_untracked)) touches_untracked_heap = YES;
+         if (o->mapped) {
+             double t = perf_on ? now_seconds() : 0;
+             refresh_pages(self, task, o);
+             if (perf_on) perf_elapsed(self, PF_MAP, t, now_seconds());
+         }
+-        if (o->surface) {
+-            double t = perf_on ? now_seconds() : 0;
+-            sync_iosurface(o->surface);
+-            if (perf_on) perf_elapsed(self, PF_SURFACE, t, now_seconds());
++        if (o->surface && o->surface->iosurface) {
++            HvObject *surf = o->surface;
++            BOOL already_synced = NO;
++            for (uint32_t si = 0; si < synced_surface_count; si++) {
++                if (synced_surfaces[si] == surf) { already_synced = YES; break; }
++            }
++            if (!already_synced) {
++                if (synced_surface_count < 16) synced_surfaces[synced_surface_count++] = surf;
++                double t = perf_on ? now_seconds() : 0;
++                sync_iosurface(surf);
++                if (perf_on) perf_elapsed(self, PF_SURFACE, t, now_seconds());
++            }
+         }
+         uint32_t flags = res[i * 2 + 1];
+         HvObject *base = o;
+@@ -2538,6 +2683,10 @@ typedef struct {
+         if (flags & 4) sync_after = YES;
+     }
+     [blit endEncoding];
++    if (touches_untracked_heap) {
++        if (!heap_event) heap_event = [device newEvent];
++        if (heap_event && heap_event_val) [cb encodeWaitForEvent:heap_event value:heap_event_val];
++    }
+     transferRows(cb, uploads, NO);
+     /* Bit 1: this exec writes it, so the guest's copy is out of date from here on. Never
+        upload that over what the GPU drew: mostly zeros, which show as black boxes. */
+@@ -2591,7 +2740,14 @@ typedef struct {
+             }
+             continue;
+         }
+-        if (!e && type == 1) e = [cb computeCommandEncoder], pipeline_set = NO;
++        if (!e && type == 1) {
++            e = [cb computeCommandEncoder];
++            pipeline_set = NO;
++            compute_imageblock_set = NO;
++            compute_needs_imageblock = NO;
++            compute_dispatched = NO;
++            compute_touched_heap = NO;
++        }
+         if (!e && type == 2) e = [cb blitCommandEncoder];
+         etype = type;
+         @try {
+@@ -2645,6 +2801,8 @@ typedef struct {
+         }
+         [back endEncoding];
+     }
++    if (touches_untracked_heap && heap_event)
++        [cb encodeSignalEvent:heap_event value:++heap_event_val];
+     double t1 = now_seconds();
+     [self commit:cb channel:ch stamp:stamp complete:YES readback:readback linearReadback:linearReadback];
+     double t2 = now_seconds();
+@@ -2656,7 +2814,7 @@ typedef struct {
+     if (++execs % 2000 == 0) {
+         static double t0;
+         if (!t0) t0 = now_seconds();
+-        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, lib-cache %llu/%llu, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, (unsigned long long)lib_hits, (unsigned long long)lib_misses, now_seconds() - t0, encode_time, gpu_wait_time);
++        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, lib-cache %llu/%llu, pipe-cache %llu/%llu, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, (unsigned long long)lib_hits, (unsigned long long)lib_misses, (unsigned long long)pipe_hits, (unsigned long long)pipe_misses, now_seconds() - t0, encode_time, gpu_wait_time);
+         encode_time = gpu_wait_time = 0;
+     }
+     return YES;
+diff --git a/host/kick_policy.h b/host/kick_policy.h
+index e6cca9f..80c5287 100644
+--- a/host/kick_policy.h
++++ b/host/kick_policy.h
+@@ -7,4 +7,12 @@ static inline unsigned hv_kick_interval(unsigned cadence, int big_lock, int hot)
+     if (hot && cadence < 2000) return 2000;
+     return cadence;
+ }
++/* Back off kicker polling when every vCPU is parked, including in Nominal heat state,
++ * so idle periods do not keep a 1 kHz host wakeup timer running. */
++static inline unsigned hv_kick_idle_interval(unsigned base, int big_lock, int adaptive, int idle_ticks) {
++    if (big_lock || !adaptive || idle_ticks <= 0) return base;
++    unsigned next = idle_ticks >= 2 ? base * 4 : base * 2;
++    if (next > 4000) next = 4000;
++    return next > base ? next : base;
++}
+ #endif
+diff --git a/host/vm.c b/host/vm.c
+index 73c5397..ec7c20a 100644
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -379,7 +379,7 @@ void hv_vm_destroy(void) {
+ static void *kicker_thread(void *unused) {
+     (void)unused;
+     uint64_t last_sweep = mach_absolute_time(), last_audio = last_sweep;
+-    int idle = 0;
++    int idle_ticks = 0;
+     const char *setting = getenv("HV_KICK_US");
+     unsigned cadence = setting && !strcmp(setting, "2000") ? 2000 :
+                        setting && !strcmp(setting, "4000") ? 4000 : 1000;
+@@ -388,12 +388,11 @@ static void *kicker_thread(void *unused) {
+     unsigned previous = 0;
+     fprintf(stderr, "hengevm: kicker %u us (big-lock 1000 us, full sweep 16000 us, thermal %d)\n", cadence, adaptive);
+     while (!atomic_load(&kicker_stopped)) {
+-        unsigned interval = hv_kick_interval(cadence, m.big_lock_on, adaptive && hv_host_thermal_pressure());
+-        if (idle && adaptive && !m.big_lock_on && interval == 2000 && hv_host_thermal_pressure())
+-            interval = 4000;
+-        if (interval != previous && !idle) {
+-            fprintf(stderr, "hengevm: kicker active %u us\n", interval);
+-            previous = interval;
++        unsigned base = hv_kick_interval(cadence, m.big_lock_on, adaptive && hv_host_thermal_pressure());
++        unsigned interval = hv_kick_idle_interval(base, m.big_lock_on, adaptive, idle_ticks);
++        if (base != previous) {
++            fprintf(stderr, "hengevm: kicker active %u us\n", base);
++            previous = base;
+         }
+         usleep(interval);
+         if (atomic_load(&kicker_stopped)) break;
+@@ -406,18 +405,37 @@ static void *kicker_thread(void *unused) {
+                     now / 24000000.0, (unsigned long long)(written >= readBytes ? written - readBytes : 0),
+                     (unsigned long long)readBytes, (unsigned long long)__atomic_load_n(&snd->underruns, __ATOMIC_RELAXED));
+         }
+-        idle = 0;
++        int all_idle = 1;
++        for (int i = 0; i < m.ncpus; ++i)
++            if (__atomic_load_n(&m.percpu[i].active, __ATOMIC_RELAXED)) { all_idle = 0; break; }
++        if (all_idle && !m.big_lock_on) {
++            if (idle_ticks < 2) idle_ticks++;
++        } else {
++            idle_ticks = 0;
++        }
+         if (m.big_lock_on || now - last_sweep >= 24ull * 16000) {
+             last_sweep = now;
+-            hv_machine_kick_all(&m);
++            if (m.big_lock_on) {
++                hv_machine_kick_all(&m);
++            } else {
++                int kicked_sweep = 0;
++                for (int i = 0; i < m.ncpus; i++) {
++                    if (!m.cpus[i]) continue;
++                    int is_active = __atomic_load_n(&m.percpu[i].active, __ATOMIC_RELAXED);
++                    uint64_t due = __atomic_load_n(&m.cpus[i]->timer_due, __ATOMIC_RELAXED);
++                    if (is_active || (due && now >= due)) {
++                        __atomic_store_n(&m.cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
++                        kicked_sweep = 1;
++                    }
++                }
++                if (kicked_sweep) {
++                    if (m.stats_interval) m.stats.kick_src[2]++;
++                    __asm__ volatile("sev" ::: "memory");
++                }
++            }
+             continue;
+         }
+         int kicked_any = 0;
+-        if (adaptive && interval >= 2000) {
+-            idle = 1;
+-            for (int i = 0; i < m.ncpus; ++i)
+-                if (__atomic_load_n(&m.percpu[i].active, __ATOMIC_RELAXED)) { idle = 0; break; }
+-        }
+         if (m.cpus[0] && __atomic_load_n(&m.percpu[0].active, __ATOMIC_RELAXED)) {
+             __atomic_store_n(&m.cpus[0]->exit_req, 1, __ATOMIC_SEQ_CST);
+             kicked_any = 1;
+diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
+index 1633558..1d69342 100644
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -23,7 +23,7 @@ enum EngineTuning {
+         // halves the CPU left for apps for animation few will notice.
+         "HV_HZ": "60",         // the refresh rate macOS is told its display has
+         "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
+-        "HV_SYNC_WAIT": "2",   // park long inter-CPU waits under serious or critical host heat pressure
++        "HV_SYNC_WAIT": "1",   // park long inter-CPU waits after a brief spin to avoid Nominal busy-spin drain
+         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
+         "HV_QOS": "init",      // leave interactive priority to input and presentation by default
+         "HV_KICK_US": "1000",
+diff --git a/tests/test_271_policy.c b/tests/test_271_policy.c
+index c76d867..90851c1 100644
+--- a/tests/test_271_policy.c
++++ b/tests/test_271_policy.c
+@@ -9,6 +9,14 @@ int main(void) {
+     assert(hv_kick_interval(1000, 0, 1) == 2000);
+     assert(hv_kick_interval(4000, 0, 1) == 4000);
+     assert(hv_kick_interval(4000, 1, 1) == 1000);
++    /* Build 274: idle kicker backoff in Nominal and hot states, never slowing big-lock or non-adaptive mode. */
++    assert(hv_kick_idle_interval(1000, 0, 1, 0) == 1000);
++    assert(hv_kick_idle_interval(1000, 0, 1, 1) == 2000);
++    assert(hv_kick_idle_interval(1000, 0, 1, 2) == 4000);
++    assert(hv_kick_idle_interval(1000, 0, 1, 10) == 4000);
++    assert(hv_kick_idle_interval(2000, 0, 1, 1) == 4000);
++    assert(hv_kick_idle_interval(1000, 1, 1, 2) == 1000);
++    assert(hv_kick_idle_interval(1000, 0, 0, 2) == 1000);
+     assert(hv_linear_layout(36,32,4,0,160,16384,64) == HV_LINEAR_ALIGNMENT);
+     assert(hv_linear_layout(36,32,4,0,192,16384,64) == HV_LINEAR_OK);
+     assert(hv_linear_layout(36,32,4,0,128,16384,64) == HV_LINEAR_ROW);
+diff --git a/tests/test_engine_tuning.swift b/tests/test_engine_tuning.swift
+index fe9ddaf..28c0c59 100644
+--- a/tests/test_engine_tuning.swift
++++ b/tests/test_engine_tuning.swift
+@@ -36,7 +36,7 @@ struct EngineTuningTests {
+                "Metadata settings preserve unrelated environment entries")
+         expect(environment("HV_HZ") == "60", "Unchanged refresh defaults")
+         expect(environment("HV_STATS") == "0", "Interactive sessions do not profile hot CPU paths by default")
+-        expect(environment("HV_SYNC_WAIT") == "2", "Only hot sessions park long acknowledgements by default")
++        expect(environment("HV_SYNC_WAIT") == "1", "Long acknowledgements park after a brief spin by default")
+         expect(environment("HV_QOS") == "init", "Guest CPUs start below interactive priority by default")
+         expect(environment("HV_KICK_US") == "1000", "Default kicker unchanged")
+         expect(environment("HV_PVG_DRAWABLES") == "3", "Default display unchanged")
+@@ -99,7 +99,7 @@ struct EngineTuningTests {
+         try FileManager.default.removeItem(at: envFile)
+         EngineTuning.apply(defaults: preferences, documents: documents)
+         expect(environment("HV_STATS") == "0", "Removing the diagnostic override disables profiling on the next boot")
+-        expect(environment("HV_SYNC_WAIT") == "2", "Removing the override restores the heat policy")
++        expect(environment("HV_SYNC_WAIT") == "1", "Removing the override restores the default sync wait policy")
+ 
+         print("Engine tuning: \(checks) checks passed")
+     }
