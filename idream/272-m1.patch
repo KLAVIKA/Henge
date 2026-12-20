@@ -1,5 +1,5 @@
 diff --git a/core/dispatch.c b/core/dispatch.c
-index d7e2a97..acc72f2 100644
+index d7e2a97..d2cbdfe 100644
 --- a/core/dispatch.c
 +++ b/core/dispatch.c
 @@ -142,7 +142,9 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
@@ -110,10 +110,10 @@ index d7e2a97..acc72f2 100644
          pthread_cond_broadcast(&m->stw_cv);
          pthread_mutex_unlock(&m->stw_mu);
 +        uint64_t done = mach_absolute_time();
-+        fprintf(stderr, "hengevm: jit-reset reason=%s blocks=%u reserved=%.1f capacity=%.1f MiB park=%.3f total=%.3f ms\n",
++        fprintf(stderr, "hengevm: jit-reset reason=%s blocks=%u reserved=%zu capacity=%zu KiB park=%llu total=%llu us\n",
 +                cause == 2 ? "code" : cause == 3 ? "blocks" : cause == 1 ? "emit" : "external",
-+                blocks, used / 262144.0, capacity / 262144.0,
-+                (parked - started) / 24000.0, (done - started) / 24000.0);
++                blocks, used / 256, capacity / 256,
++                (unsigned long long)((parked - started) / 24), (unsigned long long)((done - started) / 24));
      } else if (m->stw_active) {
          park(cpu);
          while (m->stw_active) pthread_cond_wait(&m->stw_cv, &m->stw_mu);
