@@ -1,7 +1,7 @@
 name: iDream M1 performance TIPA
 on:
   push:
-    branches: [work/idream-m1-271]
+    branches: [work/idream-m1-272]
 permissions:
   contents: read
 
@@ -44,7 +44,10 @@ jobs:
           git apply ../patches/idream/270-performance.patch
           git apply --check ../patches/idream/271-log-tuning.patch
           git apply ../patches/idream/271-log-tuning.patch
+          git apply --check ../patches/idream/272-m1.patch
+          git apply ../patches/idream/272-m1.patch
           git diff --check
+          xcrun swiftc -frontend -parse ios/Henge/SessionView.swift
           xcrun swiftc -frontend -parse ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift
       - name: Test engine settings and PVG helpers
         working-directory: Henge
@@ -60,8 +63,9 @@ jobs:
       - name: Test JIT and MMU
         working-directory: Henge
         run: |
-          make build/test_jit build/test_mmu build/test_jit_metadata
+          make build/test_jit_region build/test_jit build/test_mmu build/test_jit_metadata
           ulimit -s 65520
+          build/test_jit_region
           build/test_jit
           build/test_mmu
           build/test_jit_metadata
@@ -134,7 +138,7 @@ jobs:
         working-directory: Henge
         run: |
           VERSION=0.0.4
-          BUILD_NUM=271
+          BUILD_NUM=272
           for PLIST in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
             /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$PLIST"
@@ -147,7 +151,7 @@ jobs:
       - name: Upload iDream IPA and version notes
         uses: actions/upload-artifact@v4
         with:
-          name: iDream-M1-271-tipa-${{ github.sha }}
+          name: iDream-M1-272-tipa-${{ github.sha }}
           path: |
             iDream-Releases/**/*.tipa
             iDream-Releases/**/README.md
